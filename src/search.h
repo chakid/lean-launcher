@@ -19,6 +19,7 @@
 #include <string_view>
 #include <type_traits>
 #include <vector>
+#include "pinyin.h"
 
 namespace takeoff {
 
@@ -67,7 +68,7 @@ inline std::wstring Normalize(std::wstring_view value) {
     for (wchar_t ch : value) {
         if (IsCombiningMark(ch)) continue;  // decomposed accent: part of the preceding letter
         ch = FoldAccent(ch);
-        if (iswalnum(ch)) {
+        if (iswalnum(ch) || pinyin::IsHan(ch)) {
             normalized.push_back(static_cast<wchar_t>(towlower(ch)));
             lastWasSpace = false;
         } else if (!lastWasSpace) {
@@ -79,6 +80,16 @@ inline std::wstring Normalize(std::wstring_view value) {
         normalized.pop_back();
     }
     return normalized;
+}
+
+// Stored beside existing aliases so ScoreApp's established priority and
+// recency rules apply to pinyin without changing direct-name matching.
+inline void AppendPinyinAliases(std::wstring_view normalizedName, std::vector<std::wstring>& aliases) {
+    auto keys = pinyin::BuildKeys(normalizedName);
+    for (auto* key : {&keys.full, &keys.initials}) {
+        if (key->empty() || *key == normalizedName) continue;
+        if (std::find(aliases.begin(), aliases.end(), *key) == aliases.end()) aliases.push_back(std::move(*key));
+    }
 }
 
 // Same result as `Condense(a) == Condense(b)` with a non-empty condensed

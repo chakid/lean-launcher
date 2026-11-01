@@ -1,0 +1,7 @@
+# LiteRun application icon
+
+Created with the built-in image generation tool. The source PNG is `literun-icon.png`; the Windows resource is `../src/app.ico`, containing 16, 24, 32, 48, 64, 128 and 256 pixel variants. ICO conversion only changes file format and resolution, preserving transparency. The existing shared resource ID supplies both executable/window and notification-area icons.
+
+## Generation prompt
+
+Create exactly ONE polished square Windows desktop app icon for a lightweight app launcher called LiteRun. No text or letters. A solid deep cobalt-blue rounded square tile, with a restrained luminous blue-to-teal diagonal gradient, containing a bold crisp white geometric lightning / forward-launch arrow emblem angled upward-right. The emblem combines a clean open circular search orbit in the lower-left with a simple swift arrow exiting upper-right, unified as ONE monogram-like abstract symbol. Minimal flat vector-style silhouette with subtle premium depth, generous internal breathing room, excellent legibility at 16x16 and 32x32. Very clean precise geometry, thick consistent strokes, no fine detail, no mascot, no sparkle, no thin outlines, no scene, no mockup, no additional icons, no words, no watermark. The tile takes about 88 percent of the square canvas. Outside the rounded tile is genuinely transparent alpha, with no cast shadow outside tile. Output a single centered app icon at 1024 square resolution.

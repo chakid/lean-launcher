@@ -78,7 +78,6 @@ inline constexpr BoolField kBools[] = {
     {"CheckForUpdates", &Settings::checkForUpdates},
     {"KeepOpenOnFocusLoss", &Settings::keepOpenOnFocusLoss},
     {"RestoreLastQuery", &Settings::restoreLastQuery},
-    {"ShowSupportBadge", &Settings::showSupportBadge},
     {"FileSearchEnabled", &Settings::enableFileSearch},
     {"WebSearchEnabled", &Settings::enableWebSearch},
     {"SystemCommandsEnabled", &Settings::enableSystemCommands},
@@ -520,6 +519,8 @@ inline std::string ExportJson(const takeoff::Settings& settings, const PortableE
     for (const auto& f : kTexts) {
         key(f.key); AppendJsonString(out, settings.*(f.member));
     }
+    key("Language"); out += std::to_string(static_cast<uint32_t>(settings.language));
+    key("Theme"); out += std::to_string(static_cast<uint32_t>(settings.theme));
     key("QuickOpenTarget"); out += std::to_string(settings.quickOpenTarget);
     out += "\n  }";
     const auto array = [&](const char* name, const std::vector<std::wstring>& values) {
@@ -653,6 +654,16 @@ inline ImportResult ParseImport(std::string_view json, const takeoff::Settings& 
         if (ReadInteger(*v, 0, kQuickOpenTargetCount - 1, target)) candidate.quickOpenTarget = target;
         else skip("QuickOpenTarget", L"is out of range");
     }
+    if (const JsonValue* v = values->Find("Language")) {
+        int value = 0;
+        if (ReadInteger(*v, 0, 1, value)) candidate.language = appearance::LanguageFromValue(value);
+        else skip("Language", L"must be 0 (English) or 1 (Chinese)");
+    }
+    if (const JsonValue* v = values->Find("Theme")) {
+        int value = 0;
+        if (ReadInteger(*v, 0, 1, value)) candidate.theme = appearance::ThemeFromValue(value);
+        else skip("Theme", L"must be 0 (dark) or 1 (light)");
+    }
     candidate.runAtStartup = current.runAtStartup;  // NFR-016: never from a file
 
     // Count changed settings (a shortcut counts once, whatever parts changed).
@@ -670,6 +681,8 @@ inline ImportResult ParseImport(std::string_view json, const takeoff::Settings& 
         if (candidate.*(f.member) != current.*(f.member)) ++result.changed;
     }
     if (candidate.quickOpenTarget != current.quickOpenTarget) ++result.changed;
+    if (candidate.language != current.language) ++result.changed;
+    if (candidate.theme != current.theme) ++result.changed;
 
     if (const JsonValue* v = root.Find("vaultPath")) {
         if (v->type == JsonValue::Type::String && IsPlainText(v->text) && !v->text.empty()) result.vaultPath = v->text;

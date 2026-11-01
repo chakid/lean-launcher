@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <string>
 #include <string_view>
+#include "appearance.h"
 
 namespace takeoff {
 
@@ -31,6 +32,8 @@ struct HotkeyBinding {
 };
 
 struct Settings {
+    leanlauncher::appearance::Language language = leanlauncher::appearance::Language::English;
+    leanlauncher::appearance::Theme theme = leanlauncher::appearance::Theme::Dark;
     HotkeyBinding launcherHotkey{kModAlt, kVkSpace};
     HotkeyBinding actionsHotkey{kModControl, 'K'};
     HotkeyBinding administratorHotkey{kModControl, 0};
@@ -47,8 +50,6 @@ struct Settings {
     // Remember last search: the next open brings the previous query back, selected.
     bool keepOpenOnFocusLoss = false;
     bool restoreLastQuery = false;
-    // The small heart + "Support" badge in the launcher footer (links to the shop page). On by default, hideable.
-    bool showSupportBadge = true;
     bool enableFileSearch = true;
     bool enableWebSearch = true;
     // US-041: lock/sleep/restart/... command rows. Off = no command rows.

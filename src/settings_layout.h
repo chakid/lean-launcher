@@ -12,13 +12,13 @@
 namespace leanlauncher {
 namespace settings_layout {
 
-inline constexpr float kRowHeight = 47.0f;
-// The first card's header sits 16px from the top; its card 20px below that.
-inline constexpr float kFirstHeaderTop = 16.0f;
+inline constexpr float kRowHeight = 56.0f;
+// Breathing room above the first section and between its caption and card.
+inline constexpr float kFirstHeaderTop = 20.0f;
 // Spacing shared by every card: header to its card, card to the next header.
-inline constexpr float kHeaderToCard = 20.0f;
-inline constexpr float kCardToNextHeader = 18.0f;
-inline constexpr float kBottomPadding = 16.0f;
+inline constexpr float kHeaderToCard = 24.0f;
+inline constexpr float kCardToNextHeader = 22.0f;
+inline constexpr float kBottomPadding = 20.0f;
 
 // Where a row sits in a tab: which card and which position inside it.
 struct RowSlot {

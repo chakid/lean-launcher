@@ -39,7 +39,63 @@ void Check(bool condition, const char* description) {
 }
 
 int main() {
+    {
+        namespace ap = leanlauncher::appearance;
+        namespace io = leanlauncher::settings_io;
+        takeoff::Settings defaults;
+        Check(defaults.language == ap::Language::English && defaults.theme == ap::Theme::Dark,
+              "appearance defaults preserve existing English/dark UI");
+        Check(ap::LanguageFromValue(99) == ap::Language::English && ap::ThemeFromValue(99) == ap::Theme::Dark,
+              "invalid saved appearance values fall back safely");
+        Check(ap::Translate(ap::Language::Chinese, L"Settings") == L"设置", "Chinese UI translation");
+        Check(ap::Translate(ap::Language::English, L"Settings") == L"Settings", "English UI translation");
+        Check(ap::Translate(ap::Language::Chinese, L"Unknown custom label") == L"Unknown custom label", "untranslated copy remains intact");
+        for (size_t i = 1; i < std::size(ap::kTranslations); ++i)
+            Check(ap::kTranslations[i - 1].english < ap::kTranslations[i].english, "translation catalog sorted and unique");
+        auto selected = defaults; selected.language = ap::Language::Chinese; selected.theme = ap::Theme::Light;
+        const auto exported = io::ExportJson(selected, {}, {}, L"2.4.0");
+        auto imported = io::ParseImport(exported, defaults);
+        Check(imported.ok && imported.settings.language == selected.language && imported.settings.theme == selected.theme,
+              "appearance export/import round trip");
+        Check(imported.changed == 2, "appearance changes counted in import preview");
+        auto old = io::ParseImport(R"({"format":"lean-launcher-settings","schemaVersion":1,"settings":{}})", selected);
+        Check(old.ok && old.settings.language == selected.language && old.settings.theme == selected.theme,
+              "old exports retain current appearance");
+        auto bad = io::ParseImport(R"({"format":"lean-launcher-settings","schemaVersion":1,"settings":{"Language":2,"Theme":"light"}})", selected);
+        Check(bad.ok && bad.skipped.size() == 2 && bad.settings.language == selected.language && bad.settings.theme == selected.theme,
+              "invalid imported appearance values are skipped");
+    }
     using namespace takeoff;
+    {
+        Check(Normalize(L"微信") == L"微信", "Han names survive normalization independently of CRT locale");
+        std::vector<std::wstring> aliases;
+        const auto name = Normalize(L"微信");
+        AppendPinyinAliases(name, aliases);
+        Check(aliases.size() == 2 && aliases[0] == L"weixin" && aliases[1] == L"wx", "Chinese app index stores full pinyin and initials");
+        for (const auto query : {L"wx", L"Wx", L"WX", L"weixin", L"WeiXin", L"WEIXIN", L"wei xin"})
+            Check(ScoreApp(name, aliases, Normalize(query)) >= 0, "Chinese app matches mixed-case full pinyin and initials");
+        Check(ScoreApp(name, aliases, L"微信") > ScoreApp(name, aliases, L"wx"), "literal Chinese name outranks pinyin aliases");
+        Check(ScoreApp(L"wx", {}, L"wx") > ScoreApp(name, aliases, L"wx"), "literal Latin application name outranks a pinyin alias");
+        Check(ScoreApp(name, aliases, L"unrelated") == -1, "pinyin does not match unrelated queries");
+        Check(ScoreApp(name, aliases, L"wx", 0) > ScoreApp(name, aliases, L"wx"), "pinyin results retain recency boost");
+        AppendPinyinAliases(name, aliases);
+        Check(aliases.size() == 2, "reindexing does not duplicate pinyin aliases");
+
+        std::vector<std::wstring> mixedAliases;
+        const auto mixedName = Normalize(L"腾讯QQ 2026");
+        AppendPinyinAliases(mixedName, mixedAliases);
+        Check(ScoreApp(mixedName, mixedAliases, Normalize(L"TXQQ")) >= 0 &&
+              ScoreApp(mixedName, mixedAliases, Normalize(L"tengxunqq")) >= 0,
+              "mixed Chinese Latin app names retain Latin suffixes in both pinyin keys");
+        std::vector<std::wstring> latinAliases{L"vscode"};
+        AppendPinyinAliases(Normalize(L"Visual Studio Code"), latinAliases);
+        Check(latinAliases.size() == 1 && latinAliases.front() == L"vscode", "Latin names keep original aliases with no pinyin allocation");
+        Check(pinyin::BuildKeys(L"").full.empty() && pinyin::Reading(L'A') == nullptr,
+              "empty and non-Han names have no pinyin reading");
+        // The embedded table is offsets rather than per-character pointers.
+        Check(sizeof(pinyin::detail::kUnifiedReadings) + sizeof(pinyin::detail::kCompatibilityReadings) +
+              sizeof(pinyin::detail::kSyllables) < 60 * 1024, "embedded pinyin mapping remains below 60 KiB");
+    }
     Check(Normalize(L"  Visual-Studio.Code! ") == L"visual studio code", "normalization");
     Check(Normalize(L"!!!").empty(), "punctuation-only query");
 
@@ -1215,7 +1271,7 @@ int main() {
 
         auto writeExclusionsFile = [&](const std::wstring& name, const std::string& utf8Content) {
             const std::wstring path = (scratchDir / name).wstring();
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
             out << utf8Content;
             out.close();
             return path;
@@ -1300,7 +1356,7 @@ int main() {
         Check(fs::exists(newFilePath, ec), "EnsureExclusionsFileWithHeader: file now exists");
 
         auto readAll = [](const std::wstring& p) {
-            std::ifstream f(p, std::ios::binary);
+            std::ifstream f(std::filesystem::path(p), std::ios::binary);
             std::ostringstream ss;
             ss << f.rdbuf();
             return ss.str();
@@ -1314,7 +1370,7 @@ int main() {
 
         // Second call on an already-existing file must not clobber user edits.
         {
-            std::ofstream userEdit(newFilePath, std::ios::binary | std::ios::app);
+            std::ofstream userEdit(std::filesystem::path(newFilePath), std::ios::binary | std::ios::app);
             userEdit << "\r\nD:\\MyStuff\r\n";
         }
         const std::string beforeSecondCall = readAll(newFilePath);
@@ -1768,7 +1824,7 @@ int main() {
         Check(!results.empty() && results[0].path == L"D:\\Cache\\Test\\a.txt",
               "LoadIndexCache reconstructs items with correct interned paths");
 
-        std::ofstream corrupt(corruptCachePath, std::ios::binary);
+        std::ofstream corrupt(std::filesystem::path(corruptCachePath), std::ios::binary);
         corrupt << "not a real cache file";
         corrupt.close();
         Check(!FileIndex::Instance().LoadIndexCache(corruptCachePath),
@@ -1778,7 +1834,7 @@ int main() {
         // that would drive std::vector<DirectoryEntry> to try to allocate
         // ~4 billion entries - must return false, not throw/crash.
         {
-            std::ofstream garbled(garbledCachePath, std::ios::binary);
+            std::ofstream garbled(std::filesystem::path(garbledCachePath), std::ios::binary);
             uint32_t magic = takeoff::kCacheMagic;
             uint32_t version = takeoff::kCacheFormatVersion;
             uint32_t hugeDirCount = 0xFFFFFFFFu;
@@ -1796,7 +1852,7 @@ int main() {
         // bounds on the UI thread - so it has to be rejected explicitly.
         const std::wstring oobCachePath = (testCacheDir / L"cache_oob_index_test.bin").wstring();
         {
-            std::ofstream oob(oobCachePath, std::ios::binary);
+            std::ofstream oob(std::filesystem::path(oobCachePath), std::ios::binary);
             auto put32 = [&oob](uint32_t v) { oob.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
             put32(takeoff::kCacheMagic);
             put32(takeoff::kCacheFormatVersion);
@@ -1910,7 +1966,7 @@ int main() {
 
         const std::wstring staleCachePath = (testCacheDir / L"unloadable_cache_test.bin").wstring();
         {
-            std::ofstream stale(staleCachePath, std::ios::binary);
+            std::ofstream stale(std::filesystem::path(staleCachePath), std::ios::binary);
             uint32_t magic = takeoff::kCacheMagic;
             uint32_t wrongVersion = takeoff::kCacheFormatVersion + 1;
             stale.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
@@ -1999,7 +2055,7 @@ int main() {
         fs::remove_all(testRoot, ec);
         fs::create_directories(scanTarget, ec);
         {
-            std::ofstream seedFile((scanTarget / L"seed.txt").wstring());
+            std::ofstream seedFile((scanTarget / L"seed.txt"));
             seedFile << "seed";
         }
 
@@ -2054,7 +2110,7 @@ int main() {
 
         // Real change: add a new file, which bumps scanTarget's mtime.
         {
-            std::ofstream newFile((scanTarget / L"added.txt").wstring());
+            std::ofstream newFile((scanTarget / L"added.txt"));
             newFile << "added";
         }
         FileIndex::Instance().Start(nullptr, scanTarget.wstring(), incrementalCachePath);
@@ -2070,7 +2126,7 @@ int main() {
         fs::path deletedSubdir = scanTarget / L"doomed_subdir";
         fs::create_directories(deletedSubdir, ec);
         {
-            std::ofstream innerFile((deletedSubdir / L"inner.txt").wstring());
+            std::ofstream innerFile((deletedSubdir / L"inner.txt"));
             innerFile << "inner";
         }
         FileIndex::Instance().Start(nullptr, scanTarget.wstring(), incrementalCachePath);
@@ -2118,15 +2174,15 @@ int main() {
         fs::remove_all(testRoot, ec);
         fs::create_directories(excludedSub, ec);
         {
-            std::ofstream keep((testRoot / L"keep.txt").wstring());
+            std::ofstream keep((testRoot / L"keep.txt"));
             keep << "keep";
         }
         {
-            std::ofstream excludedByExt((testRoot / L"movie.iso").wstring());
+            std::ofstream excludedByExt((testRoot / L"movie.iso"));
             excludedByExt << "iso";
         }
         {
-            std::ofstream buried((excludedSub / L"buried.txt").wstring());
+            std::ofstream buried((excludedSub / L"buried.txt"));
             buried << "buried";
         }
 
@@ -2136,7 +2192,7 @@ int main() {
         fs::create_directories(scratchDir, ec);
         const std::wstring exclusionsPath = (scratchDir / L"exclusions_e2e_test.txt").wstring();
         {
-            std::ofstream out(exclusionsPath, std::ios::binary | std::ios::trunc);
+            std::ofstream out(std::filesystem::path(exclusionsPath), std::ios::binary | std::ios::trunc);
             out << "# test exclusions\r\n"
                 << takeoff::FileIndex::WideToUtf8Bytes(excludedSub.wstring()) << "\r\n"
                 << ".iso\r\n";
@@ -2201,11 +2257,11 @@ int main() {
         fs::remove_all(testRoot, ec);
         fs::create_directories(hiddenDir, ec);
         {
-            std::ofstream keep((scanRoot / L"warmkeep.txt").wstring());
+            std::ofstream keep((scanRoot / L"warmkeep.txt"));
             keep << "keep";
         }
         {
-            std::ofstream buried((hiddenDir / L"warmburied.txt").wstring());
+            std::ofstream buried((hiddenDir / L"warmburied.txt"));
             buried << "buried";
         }
 
@@ -2261,7 +2317,7 @@ int main() {
               "An unchanged exclusions file still loads the warm cache normally");
 
         {
-            std::ofstream out(exclusionsPath, std::ios::binary | std::ios::trunc);
+            std::ofstream out(std::filesystem::path(exclusionsPath), std::ios::binary | std::ios::trunc);
             out << takeoff::FileIndex::WideToUtf8Bytes(hiddenDir.wstring()) << "\r\n";
         }
         Check(!FileIndex::Instance().LoadIndexCache(cachePath),
@@ -2308,11 +2364,11 @@ int main() {
         fs::create_directories(hiddenDir, ec);
         fs::create_directories(stableDir, ec);
         {
-            std::ofstream keep((scanRoot / L"warmkeep.txt").wstring());
+            std::ofstream keep((scanRoot / L"warmkeep.txt"));
             keep << "keep";
         }
         {
-            std::ofstream buried((hiddenDir / L"warmburied.txt").wstring());
+            std::ofstream buried((hiddenDir / L"warmburied.txt"));
             buried << "buried";
         }
 
@@ -2371,7 +2427,7 @@ int main() {
 
         // Now edit the exclusions file while the index is live.
         {
-            std::ofstream out(exclusionsPath, std::ios::binary | std::ios::trunc);
+            std::ofstream out(std::filesystem::path(exclusionsPath), std::ios::binary | std::ios::trunc);
             out << takeoff::FileIndex::WideToUtf8Bytes(hiddenDir.wstring()) << "\r\n";
         }
         FileIndex::Instance().RunRescanPassForTest();
@@ -2414,14 +2470,14 @@ int main() {
         static constexpr Card general[] = {{shortcuts, 4}, {startup, 2}};
         static constexpr Card search[] = {{sources, 3}, {prefixes, 3}, {exclusions, 2}, {results, 2}};
 
-        // The first card keeps the old single-tab geometry: header@16, card@36.
-        Check(sl::CardHeaderTop(general, 2, 0) == 16.0f && sl::CardTop(general, 2, 0) == 36.0f,
-            "first card header sits at 16 and its card at 36");
-        // A second card starts 18px below the first card and its card 20px below its header.
-        Check(sl::CardHeaderTop(general, 2, 1) == 242.0f && sl::CardTop(general, 2, 1) == 262.0f,
+        // Roomier bilingual layout: header@20, card@44, 56px rows.
+        Check(sl::CardHeaderTop(general, 2, 0) == 20.0f && sl::CardTop(general, 2, 0) == 44.0f,
+            "first card keeps its bilingual layout header and card padding");
+        // The second card follows the first with a 22px gap and a 24px header.
+        Check(sl::CardHeaderTop(general, 2, 1) == 290.0f && sl::CardTop(general, 2, 1) == 314.0f,
             "second card follows the first with the shared header/card spacing");
-        Check(sl::ContentBottom(general, 2) == 372.0f, "General content bottom is 372");
-        Check(sl::ContentBottom(search, 4) == 636.0f, "Search content bottom is 636");
+        Check(sl::ContentBottom(general, 2) == 446.0f, "General content bottom includes roomier rows and bottom padding");
+        Check(sl::ContentBottom(search, 4) == 762.0f, "Search content bottom includes roomier rows and card spacing");
         Check(sl::ContentBottom(general, 0) == 0.0f, "an empty tab has no content");
 
         // Row lookup: card and rank inside it, -1 when absent.
@@ -2430,17 +2486,16 @@ int main() {
         Check(sl::FindRow(search, 4, 60).rank == 1 && sl::FindRow(search, 4, 61).rank == 0,
             "FindRow uses list order, not row number");
         Check(!sl::FindRow(search, 4, 4).Found(), "FindRow reports a row from another tab as absent");
-        Check(sl::RowTop(general, 2, 4) == 262.0f && sl::RowTop(general, 2, 5) == 309.0f,
+        Check(sl::RowTop(general, 2, 4) == 314.0f && sl::RowTop(general, 2, 5) == 370.0f,
             "RowTop places a row by its card and rank");
         Check(sl::RowTop(search, 4, 13) == sl::CardTop(search, 4, 2), "RowTop of a card's first row is the card top");
         Check(sl::RowTop(search, 4, 999) == 0.0f, "RowTop of an absent row is 0");
 
-        // Viewport: 482px window, 42px footer, 46px header leaves 394px. General
-        // fits without scrolling; Search overflows but its last row can still
-        // be scrolled fully into view.
+        // Viewport: 482px window, 42px footer, 46px header leaves 394px.
+        // Roomier rows overflow; the last row must still scroll fully into view.
         constexpr float viewportHeight = 482.0f - 42.0f - 46.0f;
-        Check(sl::ContentBottom(general, 2) <= viewportHeight, "General fits the settings viewport");
-        constexpr float searchMaxScroll = 636.0f - viewportHeight;
+        Check(sl::ContentBottom(general, 2) > viewportHeight, "roomier General content uses settings scrolling");
+        const float searchMaxScroll = sl::ContentBottom(search, 4) - viewportHeight;
         const float lastRowBottom = sl::RowTop(search, 4, 60) + sl::kRowHeight;
         Check(lastRowBottom - searchMaxScroll < viewportHeight, "the last Search row scrolls into view");
     }
@@ -3309,7 +3364,7 @@ int main() {
 
         Check(AppendTask(notePath, L"first task"), "AppendTask creates a new file and returns true");
 
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string firstContent = ss.str();
@@ -3320,7 +3375,7 @@ int main() {
 
         Check(AppendTask(notePath, L"second task"), "AppendTask appends to an existing file and returns true");
         check.close();
-        std::ifstream check2(notePath, std::ios::binary);
+        std::ifstream check2(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss2;
         ss2 << check2.rdbuf();
         const std::string secondContent = ss2.str();
@@ -3345,14 +3400,14 @@ int main() {
         // Write content directly (not via AppendTask) so we control the exact
         // bytes - specifically, no trailing '\n' after "existing task".
         {
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "- [ ] existing task";
         }
 
         Check(AppendTask(notePath, L"buy milk"),
             "AppendTask on a no-trailing-newline file returns true");
 
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         check.close();
@@ -3384,7 +3439,7 @@ int main() {
         DeleteFileW(notePath.c_str());
 
         Check(AppendTask(notePath, taskText), "task-add pipeline: AppendTask writes the resolved path");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         Check(ss.str().find("- [ ] write plan\n") != std::string::npos,
@@ -3423,7 +3478,7 @@ int main() {
         DeleteFileW(notePath.c_str());
 
         Check(AppendNoteText(notePath, noteText), "note-add pipeline: AppendNoteText writes the resolved path");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         Check(ss.str().find("write plan\n") != std::string::npos &&
@@ -3510,7 +3565,7 @@ int main() {
 
         Check(AppendLogEntry(notePath, L"first entry", L"## Log"),
             "AppendLogEntry creates a new file and returns true");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3528,13 +3583,13 @@ int main() {
         const std::wstring notePath = std::wstring(tempDir) + L"LeanLauncherTest_LogWithHeading.md";
         DeleteFileW(notePath.c_str());
         {
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "# Daily\n\n## Log\n- 09:00: woke up\n\n## Other section\nunrelated\n";
         }
 
         Check(AppendLogEntry(notePath, L"back from a walk", L"## Log"),
             "AppendLogEntry writes to an existing file and returns true");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3568,13 +3623,13 @@ int main() {
         const std::wstring notePath = std::wstring(tempDir) + L"LeanLauncherTest_LogNoHeading.md";
         DeleteFileW(notePath.c_str());
         {
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "# Daily\nsome notes\n";
         }
 
         Check(AppendLogEntry(notePath, L"no heading here", L"## Log"),
             "AppendLogEntry succeeds even when the configured heading is missing");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3591,13 +3646,13 @@ int main() {
         const std::wstring notePath = std::wstring(tempDir) + L"LeanLauncherTest_LogNoTrailingNewline.md";
         DeleteFileW(notePath.c_str());
         {
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "## Log\n- 09:00: woke up";  // no trailing newline
         }
 
         Check(AppendLogEntry(notePath, L"buy milk", L"## Log"),
             "AppendLogEntry on a no-trailing-newline file returns true");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3617,13 +3672,13 @@ int main() {
         {
             // UTF-8 bytes for "café 🌱" seeded directly so this test doesn't
             // depend on the compiler's source-file encoding of a literal.
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "## Log\n- 09:00: caf\xC3\xA9 \xF0\x9F\x8C\xB1\n";
         }
 
         Check(AppendLogEntry(notePath, L"second entry", L"## Log"),
             "AppendLogEntry succeeds against a file containing multi-byte UTF-8 content");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3644,13 +3699,13 @@ int main() {
         const std::wstring notePath = std::wstring(tempDir) + L"LeanLauncherTest_LogNoBlankBeforeHeading.md";
         DeleteFileW(notePath.c_str());
         {
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "## Log\n- 09:00: woke up\n## Other section\nunrelated\n";
         }
 
         Check(AppendLogEntry(notePath, L"back from a walk", L"## Log"),
             "AppendLogEntry writes to an existing file with no blank separator and returns true");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3670,13 +3725,13 @@ int main() {
         const std::wstring notePath = std::wstring(tempDir) + L"LeanLauncherTest_LogMultiBlankBeforeHeading.md";
         DeleteFileW(notePath.c_str());
         {
-            std::ofstream seed(notePath, std::ios::binary);
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);
             seed << "## Log\n- 09:00: woke up\n\n\n## Other section\nunrelated\n";
         }
 
         Check(AppendLogEntry(notePath, L"back from a walk", L"## Log"),
             "AppendLogEntry writes to an existing file with multiple blank separator lines and returns true");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -3699,13 +3754,13 @@ int main() {
         const std::wstring notePath = std::wstring(tempDir) + L"LeanLauncherTest_LogGenuinelyEmptyFile.md";
         DeleteFileW(notePath.c_str());
         {
-            std::ofstream seed(notePath, std::ios::binary);  // writes zero bytes
+            std::ofstream seed(std::filesystem::path(notePath), std::ios::binary);  // writes zero bytes
         }
 
         Check(AppendLogEntry(notePath, L"first entry", L"## Log"),
             "AppendLogEntry succeeds on a genuinely empty (0-byte) existing file - the read/decode-failure guard "
             "must not false-positive on a legitimate empty read");
-        std::ifstream check(notePath, std::ios::binary);
+        std::ifstream check(std::filesystem::path(notePath), std::ios::binary);
         std::ostringstream ss;
         ss << check.rdbuf();
         const std::string content = ss.str();
@@ -4374,13 +4429,6 @@ int main() {
         io::ImportResult behaviourBack = io::ParseImport(behaviourJson, defaults);
         Check(behaviourBack.ok && behaviourBack.changed == 2 && behaviourBack.settings.keepOpenOnFocusLoss &&
               behaviourBack.settings.restoreLastQuery, "both behaviour settings import");
-        // The footer support badge: on by default, can be hidden, and the choice survives export and import.
-        Check(defaults.showSupportBadge, "support badge is shown by default");
-        takeoff::Settings hidden = defaults;
-        hidden.showSupportBadge = false;
-        io::ImportResult hiddenBack = io::ParseImport(io::ExportJson(hidden, {}, {}, L"2.1.0"), defaults);
-        Check(hiddenBack.ok && hiddenBack.changed == 1 && !hiddenBack.settings.showSupportBadge,
-            "hiding the support badge exports and imports");
         // US-063: opening notes in a new tab is off by default and survives export and import.
         Check(!defaults.openNotesInNewTab, "opening notes in a new tab is off by default");
         takeoff::Settings newTab = defaults;
@@ -4792,7 +4840,7 @@ int main() {
         Check(!pm::AppendToExistingNote(missingNote, pm::LogText(25, L"x"), L"## Log") && !fs::exists(missingNote),
               "a missing daily note is never created by the timer");
         {
-            std::ofstream note(missingNote, std::ios::binary);
+            std::ofstream note(std::filesystem::path(missingNote), std::ios::binary);
             note << "# Today\n\n## Log\n- 09:00: start\n";
         }
         Check(pm::AppendToExistingNote(missingNote, pm::LogText(25, L"write intro"), L"## Log"), "an existing note gets the line");
@@ -4890,11 +4938,11 @@ int main() {
         fs::remove_all(previewDir, pvEc);
         fs::create_directories(previewDir, pvEc);
         const std::wstring big = (previewDir / L"big.txt").wstring();
-        { std::ofstream f(big, std::ios::binary); f << std::string(100 * 1024, 'a'); }
+        { std::ofstream f(std::filesystem::path(big), std::ios::binary); f << std::string(100 * 1024, 'a'); }
         auto read = pv::ReadPreviewBytes(big);
         Check(read.bytes.size() == pv::kMaxPreviewBytes && read.truncated, "reads stop at 64 KB and say so");
         const std::wstring smallFile = (previewDir / L"small.txt").wstring();
-        { std::ofstream f(smallFile, std::ios::binary); f << "hello"; }
+        { std::ofstream f(std::filesystem::path(smallFile), std::ios::binary); f << "hello"; }
         read = pv::ReadPreviewBytes(smallFile);
         Check(read.bytes == "hello" && !read.truncated && read.error == 0, "small files are read whole");
         {

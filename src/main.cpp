@@ -309,7 +309,12 @@ void AddSystemCommands(std::vector<AppEntry>& apps) {
     sc::PowerCaps caps;
     SYSTEM_POWER_CAPABILITIES power{};
     if (GetPwrCapabilities(&power)) {
+#ifdef __MINGW32__
+        // MinGW's older power-capability struct has no named AoAc field.
+        caps.canSleep = power.SystemS3 || IsPwrSuspendAllowed();
+#else
         caps.canSleep = power.SystemS3 || power.AoAc;
+#endif
         caps.canHibernate = power.SystemS4 && power.HiberFilePresent;
     }
     for (const auto& def : sc::kCommands) {
@@ -551,6 +556,7 @@ std::vector<AppEntry> BuildAppIndex() {
             }
             apps.push_back(std::move(entry));
         }
+        for (auto& app : apps) takeoff::AppendPinyinAliases(app.normalizedName, app.aliases);
         return apps;
     }
     PWSTR knownFolderPath = nullptr;
@@ -650,6 +656,7 @@ std::vector<AppEntry> BuildAppIndex() {
         return CompareStringOrdinal(
             left.name.c_str(), -1, right.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     });
+    for (auto& app : uniqueApps) takeoff::AppendPinyinAliases(app.normalizedName, app.aliases);
     return uniqueApps;
 }
 
@@ -679,7 +686,7 @@ bool IsBoxedThumbnail(IWICBitmap* bitmap) {
         return false;
     }
     UINT bufferSize = 0;
-    WICInProcPointer data = nullptr;
+    BYTE* data = nullptr;
     if (FAILED(lock->GetDataPointer(&bufferSize, &data)) || bufferSize < 256 * 256 * 4) {
         return false;
     }
@@ -865,7 +872,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int nCmdShow) {
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const bool startMinimized = ShouldStartMinimized(nCmdShow);
+    // Always expose the isolated test fixture, including SW_HIDE launches.
+    const bool startMinimized = !kUiTest && ShouldStartMinimized(nCmdShow);
     const bool replaceInstance = ShouldReplaceRunningInstance();
 
     HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);

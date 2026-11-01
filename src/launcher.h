@@ -5,6 +5,11 @@ class LauncherWindow {
 public:
     bool Create(HINSTANCE instance) {
         LoadSettings();
+        if constexpr (kUiTest) {
+            // Keep the isolated visual QA fixture visible when its runner
+            // yields focus back to the editor. Never used by production.
+            if (wcsstr(GetCommandLineW(), L"--appearance-preview")) settings_.keepOpenOnFocusLoss = true;
+        }
         EnsureStartMenuShortcut();
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory_.GetAddressOf())) ||
             FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -14,6 +19,8 @@ public:
         if (!CreateFormat(19.0f, DWRITE_FONT_WEIGHT_NORMAL, searchFormat_) ||
             !CreateFormat(14.0f, DWRITE_FONT_WEIGHT_MEDIUM, resultFormat_) ||
             !CreateFormat(12.0f, DWRITE_FONT_WEIGHT_NORMAL, hintFormat_) ||
+            !CreateFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, chineseSettingsTitleFormat_) ||
+            !CreateFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, chineseSettingsHintFormat_) ||
             !CreateFormat(22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, calcResultFormat_) ||
             !CreateFormat(12.5f, DWRITE_FONT_WEIGHT_NORMAL, previewMonoFormat_, L"Consolas")) return false;
 
@@ -29,7 +36,9 @@ public:
             return false;
         }
         // Not layered: DWM supplies the backdrop; Direct2D supplies premultiplied content.
-        hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        // A normal top-level fixture is discoverable by accessibility tools;
+        // production remains a taskbar-free tool window.
+        hwnd_ = CreateWindowExW(WS_EX_TOPMOST | (kUiTest ? 0 : WS_EX_TOOLWINDOW),
             kWindowClass, L"Lean Launcher", WS_POPUP | WS_THICKFRAME,
             CW_USEDEFAULT, CW_USEDEFAULT, 0, 0, nullptr, nullptr, instance, this);
         if (!hwnd_) return false;
@@ -92,8 +101,8 @@ private:
     static constexpr float kRowHeight = 42.0f;
     static constexpr float kCalcRowHeight = 58.0f;
     static constexpr float kFooterHeight = 42.0f;
-    static constexpr float kSettingsHeaderHeight = 46.0f;
-    static constexpr float kSettingsRowHeight = 47.0f;
+    static constexpr float kSettingsHeaderHeight = 52.0f;
+    static constexpr float kSettingsRowHeight = leanlauncher::settings_layout::kRowHeight;
     static constexpr float kVaultDropdownItemHeight = 36.0f;
     static constexpr int kVisibleRows = 8;
     static constexpr float kTextLeft = 48.0f;
@@ -714,10 +723,11 @@ private:
                     settings_.quickLaunchHotkey = quicklaunch::MigrateQuickLaunchHotkey(
                         static_cast<int>(ReadDword(key, L"QuickLaunchHotkey", 0)));
                 }
+                settings_.language = leanlauncher::appearance::LanguageFromValue(ReadDword(key, L"Language", 0));
+                settings_.theme = leanlauncher::appearance::ThemeFromValue(ReadDword(key, L"Theme", 0));
                 settings_.showTrayIcon = ReadDword(key, L"ShowTrayIcon", 1) != 0;
                 settings_.keepOpenOnFocusLoss = ReadDword(key, L"KeepOpenOnFocusLoss", 0) != 0;
                 settings_.restoreLastQuery = ReadDword(key, L"RestoreLastQuery", 0) != 0;
-                settings_.showSupportBadge = ReadDword(key, L"ShowSupportBadge", 1) != 0;
                 // Fallback must match settings_.checkForUpdates's coded default (false,
                 // per NFR-003: no release pipeline yet, opt-in only). A fallback of 1
                 // here would silently re-enable background update checks the moment
@@ -1048,6 +1058,8 @@ private:
             struct Entry { const wchar_t* name; DWORD value; };
             const Entry entries[] = {
                 {L"SettingsVersion", 2},
+                {L"Language", static_cast<DWORD>(settings_.language)},
+                {L"Theme", static_cast<DWORD>(settings_.theme)},
                 {L"LauncherMod", settings_.launcherHotkey.modifiers},
                 {L"LauncherKey", settings_.launcherHotkey.key},
                 {L"LauncherOff", settings_.launcherHotkey.disabled ? 1u : 0u},
@@ -1061,7 +1073,6 @@ private:
                 {L"ShowTrayIcon", settings_.showTrayIcon ? 1u : 0u},
                 {L"KeepOpenOnFocusLoss", settings_.keepOpenOnFocusLoss ? 1u : 0u},
                 {L"RestoreLastQuery", settings_.restoreLastQuery ? 1u : 0u},
-                {L"ShowSupportBadge", settings_.showSupportBadge ? 1u : 0u},
                 {L"CheckForUpdates", settings_.checkForUpdates ? 1u : 0u},
                 {L"FileSearchEnabled", settings_.enableFileSearch ? 1u : 0u},
                 {L"WebSearchEnabled", settings_.enableWebSearch ? 1u : 0u},
@@ -1446,14 +1457,14 @@ private:
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         if (updateDownloaded_) {
-            AppendMenuW(menu, MF_STRING, 5, L"Restart to Update");
+            AppendMenuW(menu, MF_STRING, 5, Tr(L"Restart to Update").data());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
-        AppendMenuW(menu, MF_STRING, 1, L"Open Lean Launcher");
-        AppendMenuW(menu, MF_STRING, 2, L"Settings");
-        AppendMenuW(menu, MF_STRING, 4, L"Reload Programs");
+        AppendMenuW(menu, MF_STRING, 1, Tr(L"Open Lean Launcher").data());
+        AppendMenuW(menu, MF_STRING, 2, Tr(L"Settings").data());
+        AppendMenuW(menu, MF_STRING, 4, Tr(L"Reload Programs").data());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 3, L"Exit");
+        AppendMenuW(menu, MF_STRING, 3, Tr(L"Exit").data());
         SetForegroundWindow(hwnd_);
         const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY |
             TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd_, nullptr);
@@ -1475,7 +1486,9 @@ private:
             L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &transparency, &size);
         BOOL compositionEnabled = FALSE;
         DwmIsCompositionEnabled(&compositionEnabled);
-        const bool allowBlur = compositionEnabled && transparency && !contrastOn &&
+        // Light surfaces are opaque so desktop colours cannot turn white cards
+        // into a grey acrylic overlay. Dark mode retains its original backdrop.
+        const bool allowBlur = !IsLightTheme() && compositionEnabled && transparency && !contrastOn &&
             !GetSystemMetrics(SM_REMOTESESSION);
 
         // Re-applying identical DWM attributes and window regions on every
@@ -1489,7 +1502,7 @@ private:
         allowBlur_ = allowBlur;
         backdropApplied_ = true;
 
-        const BOOL dark = TRUE;
+        const BOOL dark = !IsLightTheme();
         DwmSetWindowAttribute(hwnd_, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
         const DWORD corner = kDwmwcpRound;
         nativeCorners_ = SUCCEEDED(DwmSetWindowAttribute(hwnd_, kDwmwaWindowCornerPreference, &corner, sizeof(corner)));
@@ -1509,7 +1522,7 @@ private:
         if (!acrylic_ && setComposition) {
             // Windows 10 has no documented desktop-acrylic API. Use its compositor
             // accent policy only as a fallback, with an opaque fallback on failure.
-            AccentPolicy policy{allowBlur ? 4 : 0, 0, 0xB8242424, 0};
+            AccentPolicy policy{allowBlur ? 4 : 0, 0, IsLightTheme() ? 0xE6F7F7F7u : 0xB8242424u, 0};
             AttributeData data{19, &policy, sizeof(policy)};
             const BOOL applied = setComposition(hwnd_, &data);
             if (policy.state == 4) acrylic_ = applied != FALSE;
@@ -1544,6 +1557,7 @@ private:
             (workHeight - 64 - kSearchHeight - kSectionHeight - kFooterHeight - 8) / kRowHeight),
             1, kVisibleRows);
         height_ = ResultsTop() + visibleRows_ * kRowHeight + 8 + kFooterHeight;
+        if (page_ == Page::Settings) height_ = (std::min)(560.0f, workHeight - 32.0f);
         // US-045: width_ stays the launcher area; the side panel adds
         // panelWidth_ to its right. Too narrow a work area shows the panel as
         // an overlay over the results instead, at the launcher's own width.
@@ -1708,12 +1722,13 @@ private:
     static constexpr int kRowSnippetsImport = 66;
     static constexpr int kRowKeepOpenOnFocusLoss = 67;  // issue #6
     static constexpr int kRowRestoreLastQuery = 68;
-    static constexpr int kRowShowSupportBadge = 69;
     static constexpr int kRowOpenNotesInNewTab = 70;  // US-063, in the Obsidian vault search section
     static constexpr int kRowBringObsidianToFront = 71;  // US-064, next to kRowOpenNotesInNewTab
     static constexpr int kRowWindowSwitcherEnabled = 72;  // US-065, Tools tab
     static constexpr int kRowWindowSwitcherPrefix = 73;
-    static constexpr int kSettingsMaxRow = 73;
+    static constexpr int kRowLanguage = 74;
+    static constexpr int kRowTheme = 75;
+    static constexpr int kSettingsMaxRow = 75;
     static constexpr int kRowCheckForUpdatesOnStart = 6;  // shown in About's UPDATES card
 
     // Every tab except Obsidian (an accordion) and About (fixed layout) is an
@@ -1729,9 +1744,10 @@ private:
         const SettingsCard* cards;
         std::size_t count;
     };
+    static constexpr int kAppearanceRows[] = {kRowLanguage, kRowTheme};
     static constexpr int kShortcutRows[] = {0, 1, 2, 3};
     static constexpr int kStartupRows[] = {4, 5};
-    static constexpr int kWindowRows[] = {kRowKeepOpenOnFocusLoss, kRowRestoreLastQuery, kRowShowSupportBadge};
+    static constexpr int kWindowRows[] = {kRowKeepOpenOnFocusLoss, kRowRestoreLastQuery};
     static constexpr int kBackupRows[] = {kRowAboutExportSettings, kRowAboutImportSettings};
     static constexpr int kSearchSourceRows[] = {7, 8, kRowWebSearchEngine};
     static constexpr int kSearchPrefixRows[] = {kRowFileSearchPrefix, kRowWebSearchPrefix, kRowAppSearchPrefix};
@@ -1747,6 +1763,7 @@ private:
         kRowSnippetsEnabled, kRowSnippetsPrefix, kRowSnippetsFile, kRowSnippetsOpen, kRowSnippetsImport};
 
     static constexpr SettingsCard kGeneralCards[] = {
+        {L"APPEARANCE", kAppearanceRows, static_cast<int>(std::size(kAppearanceRows))},
         {L"KEYBOARD SHORTCUTS", kShortcutRows, static_cast<int>(std::size(kShortcutRows))},
         {L"STARTUP", kStartupRows, static_cast<int>(std::size(kStartupRows))},
         {L"WINDOW", kWindowRows, static_cast<int>(std::size(kWindowRows))},
@@ -1785,7 +1802,7 @@ private:
         SettingsCategory::Snippets, SettingsCategory::Obsidian, SettingsCategory::About};
     static constexpr const wchar_t* kSettingsCategoryLabels[] = {
         L"General", L"Search", L"Tools", L"Snippets", L"Obsidian", L"About"};
-    static constexpr float kSettingsTabWidths[] = {66.0f, 62.0f, 54.0f, 72.0f, 84.0f, 58.0f};
+    static constexpr float kSettingsTabWidths[] = {54.0f, 48.0f, 44.0f, 66.0f, 72.0f, 48.0f};
 
     // Which of the five Obsidian action blocks is currently expanded, or
     // -1 if all are collapsed. A single int gives accordion behavior for
@@ -1928,18 +1945,20 @@ private:
     }
 
     D2D1_RECT_F CategoryTabRect(SettingsCategory cat) const {
-        constexpr float y = 11.0f;
+        constexpr float y = 14.0f;
         constexpr float h = 24.0f;
-        float x = 160.0f;
+        float totalWidth = 2.0f * (static_cast<float>(std::size(kSettingsTabWidths)) - 1.0f);
+        for (const auto width : kSettingsTabWidths) totalWidth += width;
+        float x = (width_ - totalWidth) / 2.0f;
         for (std::size_t i = 0; i < std::size(kSettingsCategories); ++i) {
             if (kSettingsCategories[i] == cat) return D2D1::RectF(x, y, x + kSettingsTabWidths[i], y + h);
-            x += kSettingsTabWidths[i] + 6.0f;
+            x += kSettingsTabWidths[i] + 2.0f;
         }
         return D2D1::RectF(0, y, 0, y + h);
     }
 
     D2D1_RECT_F ResetButtonRect() const {
-        return D2D1::RectF(width_ - 136.0f, 10.0f, width_ - 20.0f, 36.0f);
+        return D2D1::RectF(width_ - 136.0f, 13.0f, width_ - 20.0f, 39.0f);
     }
 
     float SettingsContentBottom() const {
@@ -2077,7 +2096,7 @@ private:
         KillTimer(hwnd_, kCaretTimer);
         // PreviewVisible() is false on this page, so an open side panel
         // shrinks the window back to the launcher's own width.
-        if (panelWidth_ > 0 || previewOverlay_) ResizeAndPosition();
+        ResizeAndPosition();
         ClosePreview(false);  // nothing to show on this page; reloaded on the way back
         // FindKnownVaults() calls fs::exists() per known vault; run it off
         // the UI thread so a disconnected network-drive vault can't stall
@@ -2127,7 +2146,7 @@ private:
         obsidianExpandedSection_ = -1;
         settingsScroll_ = 0.0f;
         settingsDraggingScroll_ = false;
-        if (PreviewVisible()) ResizeAndPosition();  // re-widen for a remembered open panel
+        ResizeAndPosition();  // restore search height and any remembered side panel
         SchedulePreview();
         ResetCaret();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2443,7 +2462,7 @@ private:
             AppEntry entry;
             entry.category = AppCategory::WebSearch;
             entry.parameters = webSearchText;
-            entry.name = L"Search " + settings_.webSearchEngineName + L" for “" + webSearchText + L"”";
+            entry.name = std::wstring(Tr(L"Search ")) + settings_.webSearchEngineName + L" for “" + webSearchText + L"”";
             entry.iconPath = L"msedge.exe";
             entry.normalizedName = Normalize(entry.name);
             const size_t webSearchIdx = apps_.size();
@@ -2639,7 +2658,7 @@ private:
 
     static std::vector<std::wstring> ReadExclusionLines(const std::wstring& path) {
         std::vector<std::wstring> lines;
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(std::filesystem::path(path), std::ios::binary);
         if (!file) return lines;
         std::ostringstream ss;
         ss << file.rdbuf();
@@ -2667,7 +2686,7 @@ private:
     }
 
     static bool WriteUtf8File(const std::wstring& path, const std::string& content) {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out << content;
         return static_cast<bool>(out);
@@ -2773,7 +2792,7 @@ private:
             settingsStatus_ = ec ? L"Couldn't read that file." : L"That file is too large to be a settings file.";
             return;
         }
-        std::ifstream file(source, std::ios::binary);
+        std::ifstream file(std::filesystem::path(source), std::ios::binary);
         std::ostringstream ss;
         ss << file.rdbuf();
         io::ImportResult result = io::ParseImport(ss.str(), settings_);
@@ -2849,7 +2868,7 @@ private:
             RefreshPins();
         }
         if (!newExclusions.empty() && takeoff::FileIndex::EnsureExclusionsFileWithHeader(exclusionsPath)) {
-            std::ofstream out(exclusionsPath, std::ios::binary | std::ios::app);
+            std::ofstream out(std::filesystem::path(exclusionsPath), std::ios::binary | std::ios::app);
             for (const auto& line : newExclusions) out << "\r\n" << leanlauncher::obsidian::WideToUtf8(line);
         }
         SaveSettings();
@@ -2862,6 +2881,11 @@ private:
     // part in line - hotkeys, tray icon, file index (NFR-018), note index,
     // daily-note config, and the per-feature caches.
     void ApplyRuntimeSettings(const quicklaunch::Settings& before, const std::wstring& vaultBefore) {
+        if (before.theme != settings_.theme) {
+            backdropApplied_ = false;
+            ReleasePreviewLayout();
+            ApplyBackdrop();
+        }
         RegisterShortcut();
         UpdateTrayIcon();
         dailyNoteConfig_ = leanlauncher::obsidian::ResolveDailyNoteConfig(
@@ -3034,7 +3058,7 @@ private:
             return true;
         }
         {
-            std::ifstream in(path, std::ios::binary);
+            std::ifstream in(std::filesystem::path(path), std::ios::binary);
             if (!in) {
                 snippetWarnings_ = {L"Couldn't read the snippets file"};
                 return false;
@@ -3166,7 +3190,7 @@ private:
                 settingsStatus_ = L"Your snippets file is too large or unreadable; nothing changed.";
                 return;
             }
-            std::ifstream in(file, std::ios::binary);
+            std::ifstream in(std::filesystem::path(file), std::ios::binary);
             std::string bytes(static_cast<size_t>(size), '\0');
             if (in) in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
             if (!in || in.bad() || in.gcount() != static_cast<std::streamsize>(bytes.size())) {
@@ -3227,7 +3251,7 @@ private:
         const std::filesystem::path temp = file.parent_path() / L"snippets-import.tmp";
         bool written = false;
         {
-            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            std::ofstream out(std::filesystem::path(temp), std::ios::binary | std::ios::trunc);
             if (out) {
                 out.write(yaml.data(), static_cast<std::streamsize>(yaml.size()));
                 out.flush();
@@ -4116,6 +4140,20 @@ private:
 
     void ChangeSetting(int row) {
         settingsStatus_.clear();
+        if (row == kRowLanguage || row == kRowTheme) {
+            if (row == kRowLanguage) {
+                settings_.language = settings_.language == leanlauncher::appearance::Language::English
+                    ? leanlauncher::appearance::Language::Chinese : leanlauncher::appearance::Language::English;
+            } else {
+                settings_.theme = IsLightTheme() ? leanlauncher::appearance::Theme::Dark : leanlauncher::appearance::Theme::Light;
+                backdropApplied_ = false;
+                ReleasePreviewLayout();
+                ApplyBackdrop();
+            }
+            SaveSettings();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
         if (row == kRowResetToDefaults) {
             ResetToDefaults();
             return;
@@ -4254,12 +4292,6 @@ private:
         if (row == kRowRestoreLastQuery) {
             settings_.restoreLastQuery = !settings_.restoreLastQuery;
             if (!settings_.restoreLastQuery) lastQuery_.clear();  // NFR-018: nothing kept while off
-            SaveSettings();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (row == kRowShowSupportBadge) {
-            settings_.showSupportBadge = !settings_.showSupportBadge;
             SaveSettings();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -5111,7 +5143,7 @@ private:
             case pv::SpanStyle::Muted: {
                 auto& brush = span.style == pv::SpanStyle::Muted ? previewMuted_ : previewAccent_;
                 if (!brush) target_->CreateSolidColorBrush(span.style == pv::SpanStyle::Muted ? Muted()
-                    : highContrast_ ? SystemColor(COLOR_HOTLIGHT) : D2D1::ColorF(0x7C9CFF), &brush);
+                    : highContrast_ ? SystemColor(COLOR_HOTLIGHT) : Surface(0x7C9CFF, 0x3459CA), &brush);
                 if (brush) previewLayout_->SetDrawingEffect(brush.Get(), range);
                 break;
             }
@@ -5127,13 +5159,13 @@ private:
         const D2D1_RECT_F area = PreviewRect();
         D2D1_RECT_F card = area;
         if (previewOverlay_) {
-            Fill(area, highContrast_ ? SystemColor(COLOR_WINDOW) : D2D1::ColorF(0x252527));  // square: no row shows at the corners
+            Fill(area, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x252527, 0xF6F7F9));  // square: no row shows at the corners
         } else {
             Line(area.left + 0.5f, area.top + 8, area.left + 0.5f, area.bottom - 8,
-                highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.12f));
+                highContrast_ ? Foreground() : ThemeInk(0.12f));
             card = D2D1::RectF(area.left + 8, area.top + 8, area.right - 8, area.bottom - 8);
         }
-        Fill(card, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(1, 1, 1, 0.035f), 8);
+        Fill(card, highContrast_ ? SystemColor(COLOR_BTNFACE) : ThemeInk(0.035f), 8);
         if (!preview_) return;
         const float left = card.left + 12, right = card.right - 12;
         float top = card.top + 10;
@@ -6311,10 +6343,6 @@ private:
                 }
                 return;
             }
-            if (PointInSupportBadge(x, y)) {
-                ShellExecuteW(nullptr, L"open", takeoff::kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);
-                return;
-            }
             if (x >= width_ / 2) {
                 ToggleActions();
             } else if (HasResult()) {
@@ -6352,7 +6380,7 @@ private:
         if (const int result = ResultAtPoint(x, y); result >= 0) {
             selected_ = result;
             LaunchSelected(true);
-        } else if (y >= FooterTop() && x < width_ / 2 && !PointInPreview(x, y) && !PointInSupportBadge(x, y)) {
+        } else if (y >= FooterTop() && x < width_ / 2 && !PointInPreview(x, y)) {
             LaunchSelected(true);
         }
     }
@@ -6455,10 +6483,6 @@ private:
         if (mouseKnown_ && std::abs(x - mouseX_) < 1 && std::abs(y - mouseY_) < 1) return;
         mouseX_ = x; mouseY_ = y;
         if (!mouseKnown_) { mouseKnown_ = true; return; }
-        if (const bool hovered = PointInSupportBadge(x, y); hovered != supportHovered_) {
-            supportHovered_ = hovered;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
         if (updateAvailable_) {
             const bool hovered = PointInUpdateIndicator(x, y);
             if (hovered != updateHovered_) {
@@ -6810,8 +6834,36 @@ private:
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     }
 
+    bool IsLightTheme() const { return settings_.theme == leanlauncher::appearance::Theme::Light; }
+
+    IDWriteTextFormat* SettingsTitleFormat() const {
+        return settings_.language == leanlauncher::appearance::Language::Chinese
+            ? chineseSettingsTitleFormat_.Get() : resultFormat_.Get();
+    }
+
+    IDWriteTextFormat* SettingsHintFormat() const {
+        return settings_.language == leanlauncher::appearance::Language::Chinese
+            ? chineseSettingsHintFormat_.Get() : hintFormat_.Get();
+    }
+
+    IDWriteTextFormat* KeyFormat() const {
+        return page_ == Page::Settings ? SettingsHintFormat() : hintFormat_.Get();
+    }
+
+    std::wstring_view Tr(std::wstring_view english) const {
+        return leanlauncher::appearance::Translate(settings_.language, english);
+    }
+
+    // Neutral overlays are black on light surfaces and white on dark ones.
+    D2D1_COLOR_F ThemeInk(float alpha = 1.0f) const {
+        return IsLightTheme() ? D2D1::ColorF(0, 0, 0, alpha) : D2D1::ColorF(1, 1, 1, alpha);
+    }
+    D2D1_COLOR_F Surface(UINT32 dark, UINT32 light, float alpha = 1.0f) const {
+        return D2D1::ColorF(IsLightTheme() ? light : dark, alpha);
+    }
+
     D2D1_COLOR_F Foreground() const {
-        if (!highContrast_) return D2D1::ColorF(0xF2F2F3);
+        if (!highContrast_) return Surface(0xF2F2F3, 0x263244);
         return SystemColor(COLOR_WINDOWTEXT);
     }
 
@@ -6821,7 +6873,7 @@ private:
     }
 
     D2D1_COLOR_F Muted() const {
-        return highContrast_ ? Foreground() : D2D1::ColorF(0xA7A7AC);
+        return highContrast_ ? Foreground() : Surface(0xA7A7AC, 0x748093);
     }
 
     void Fill(D2D1_RECT_F rect, D2D1_COLOR_F color, float radius = 0) {
@@ -6852,10 +6904,10 @@ private:
 
     void Key(std::wstring_view label, float x, float y, float width = 24) {
         const auto rect = D2D1::RectF(x, y, x + width, y + 22);
-        Fill(rect, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(1, 1, 1, 0.065f), 4);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.08f));
+        Fill(rect, highContrast_ ? SystemColor(COLOR_BTNFACE) : IsLightTheme() ? D2D1::ColorF(0xFBFCFE) : ThemeInk(0.065f), 4);
+        brush_->SetColor(highContrast_ ? Foreground() : IsLightTheme() ? D2D1::ColorF(0xDCE3ED) : ThemeInk(0.08f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 4, 4), brush_.Get(), 0.75f);
-        Text(label, rect, hintFormat_.Get(), highContrast_ ? SystemColor(COLOR_BTNTEXT) : Muted(),
+        Text(Tr(label), rect, KeyFormat(), highContrast_ ? SystemColor(COLOR_BTNTEXT) : Muted(),
             DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
@@ -6875,7 +6927,7 @@ private:
     float KeyBadgeWidth(std::wstring_view token) const {
         if (token == L"Enter") return 23; // Drawn as a return glyph.
         float width = 22;
-        if (auto layout = Layout(token, hintFormat_.Get(), 4096)) {
+        if (auto layout = Layout(Tr(token), KeyFormat(), 4096)) {
             DWRITE_TEXT_METRICS metrics{};
             if (SUCCEEDED(layout->GetMetrics(&metrics)))
                 width = (std::max)(22.0f, metrics.widthIncludingTrailingWhitespace + 14);
@@ -6885,7 +6937,7 @@ private:
 
     float KeyPlusWidth() const {
         float width = 16; // "+" glyph plus spacing
-        if (auto layout = Layout(L"+", hintFormat_.Get(), 64)) {
+        if (auto layout = Layout(L"+", KeyFormat(), 64)) {
             DWRITE_TEXT_METRICS metrics{};
             if (SUCCEEDED(layout->GetMetrics(&metrics)))
                 width = metrics.widthIncludingTrailingWhitespace + 8;
@@ -6911,8 +6963,8 @@ private:
         for (const auto token : SplitKeys(label)) {
             if (!first) {
                 const float plus = KeyPlusWidth();
-                Text(L"+", D2D1::RectF(x + drawn, y, x + drawn + plus, y + 22),
-                    hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_CENTER);
+                Text(Tr(L"+"), D2D1::RectF(x + drawn, y, x + drawn + plus, y + 22),
+                    KeyFormat(), Muted(), DWRITE_TEXT_ALIGNMENT_CENTER);
                 drawn += plus;
             }
             const float width = KeyBadgeWidth(token);
@@ -6926,13 +6978,13 @@ private:
     void MouseKey(float x, float y, bool hovering = false) {
         const auto rect = D2D1::RectF(x, y, x + 22, y + 22);
         Fill(rect, highContrast_ ? SystemColor(COLOR_BTNFACE)
-            : hovering ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(1, 1, 1, 0.065f), 4);
+            : hovering ? ThemeInk(0.14f) : ThemeInk(0.065f), 4);
         const auto color = highContrast_ ? SystemColor(COLOR_BTNTEXT)
             : hovering ? Foreground() : Muted();
         const auto mouse = D2D1::RectF(x + 6, y + 2, x + 16, y + 20);
         Fill(D2D1::RectF(x + 7.2f, y + 3.2f, x + 10.5f, y + 8.4f),
             highContrast_ ? SystemColor(COLOR_HIGHLIGHT)
-            : hovering ? D2D1::ColorF(0x6EA8FE) : D2D1::ColorF(1, 1, 1, 0.95f), 1.4f);
+            : hovering ? Surface(0x6EA8FE, 0x2563EB) : ThemeInk(0.95f), 1.4f);
         brush_->SetColor(color);
         target_->DrawRoundedRectangle(D2D1::RoundedRect(mouse, 5, 5), brush_.Get(), 1.1f);
         Line(x + 6, y + 9, x + 16, y + 9, color, 1.0f);
@@ -6996,8 +7048,8 @@ private:
             }
             if (input_.text.empty() && composition_.empty()) {
                 Text(settings_.obsidianEnabled
-                         ? L"Launch apps, search files, capture thoughts\u2026"
-                         : L"Launch apps, search files\u2026",
+                         ? Tr(L"Launch apps, search files, capture thoughts\u2026")
+                         : Tr(L"Launch apps, search files\u2026"),
                     D2D1::RectF(kTextLeft + 2, 0, right, kSearchHeight), searchFormat_.Get(), Muted());
             } else {
                 brush_->SetColor(Foreground());
@@ -7018,16 +7070,16 @@ private:
             Line(width_ - 74, 36, width_ - 66, 28, Muted(), 1.4f);
         }
         GearGlyph(width_ - 28, 32);
-        Line(1, kSearchHeight, width_ - 1, kSearchHeight, D2D1::ColorF(1, 1, 1, 0.09f));
+        Line(1, kSearchHeight, width_ - 1, kSearchHeight, ThemeInk(0.09f));
     }
 
     void DrawResults() {
         const std::wstring section = !indexReady_ ? L"Applications" : input_.text.empty()
             ? (recent_.empty() ? L"Applications" : L"Recent & all applications") : L"Results";
-        Text(section, D2D1::RectF(16, kSearchHeight, width_ / 2, ResultsTop()),
+        Text(Tr(section), D2D1::RectF(16, kSearchHeight, width_ / 2, ResultsTop()),
             hintFormat_.Get(), Muted());
-        const std::wstring count = !indexReady_ ? L"Indexing\u2026" : std::to_wstring(results_.size()) +
-            (input_.text.empty() ? L" apps" : results_.size() == 1 ? L" match" : L" matches");
+        const std::wstring count = !indexReady_ ? std::wstring(Tr(L"Indexing\u2026")) : std::to_wstring(results_.size()) +
+            std::wstring(Tr(input_.text.empty() ? L" apps" : results_.size() == 1 ? L" match" : L" matches"));
         Text(count, D2D1::RectF(width_ / 2, kSearchHeight, width_ - 18, ResultsTop()),
             hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_TRAILING);
 
@@ -7038,7 +7090,7 @@ private:
 
             if (hasSearchableText && settings_.enableWebSearch) {
                 SearchGlyph(width_ / 2.0f - 3.0f, center - 62.0f, 12.0f);
-                Text(!indexReady_ ? L"Finding your applications\u2026" : L"No matching applications",
+                Text(!indexReady_ ? Tr(L"Finding your applications\u2026") : Tr(L"No matching applications"),
                     D2D1::RectF(32.0f, center - 42.0f, width_ - 32.0f, center - 14.0f), resultFormat_.Get(),
                     Foreground(), DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -7050,28 +7102,28 @@ private:
                     brush_->SetColor(hovering ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground());
                     target_->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
                 } else {
-                    Fill(cardRect, hovering ? D2D1::ColorF(0x6EA8FE, 0.16f) : D2D1::ColorF(1, 1, 1, 0.055f), 8.0f);
-                    brush_->SetColor(hovering ? D2D1::ColorF(0x6EA8FE, 0.55f) : D2D1::ColorF(1, 1, 1, 0.12f));
+                    Fill(cardRect, hovering ? Surface(0x6EA8FE, 0x2563EB, 0.16f) : ThemeInk(0.055f), 8.0f);
+                    brush_->SetColor(hovering ? Surface(0x6EA8FE, 0x2563EB, 0.55f) : ThemeInk(0.12f));
                     target_->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
                 }
 
                 SearchGlyph(cardRect.left + 22.0f, (cardRect.top + cardRect.bottom) / 2.0f - 1.0f, 6.0f);
 
                 const std::wstring searchPrompt =
-                    L"Search " + settings_.webSearchEngineName + L" for \u201C" + input_.text + L"\u201D";
+                    std::wstring(Tr(L"Search ")) + settings_.webSearchEngineName + std::wstring(Tr(L" for \u201C")) + input_.text + L"\u201D";
                 const auto promptRect = D2D1::RectF(cardRect.left + 38.0f, cardRect.top, cardRect.right - 54.0f, cardRect.bottom);
                 const auto textColor = highContrast_ && hovering ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground();
                 Text(searchPrompt, promptRect, resultFormat_.Get(), textColor);
 
                 Key(L"↵", cardRect.right - 44.0f, (cardRect.top + cardRect.bottom) / 2.0f - 11.0f, 30.0f);
 
-                Text(L"Press Enter or click to search in your browser",
+                Text(Tr(L"Press Enter or click to search in your browser"),
                     D2D1::RectF(32.0f, cardRect.bottom + 12.0f, width_ - 32.0f, cardRect.bottom + 34.0f),
                     hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_CENTER);
             } else {
                 SearchGlyph(width_ / 2.0f - 3.0f, center - 48.0f, 12.0f);
-                Text(!indexReady_ ? L"Finding your applications\u2026" : !hasQuery
-                        ? L"No applications found" : L"No matching applications",
+                Text(Tr(!indexReady_ ? L"Finding your applications\u2026" : !hasQuery
+                        ? L"No applications found" : L"No matching applications"),
                     D2D1::RectF(32.0f, center - 13.0f, width_ - 32.0f, center + 17.0f), resultFormat_.Get(),
                     Foreground(), DWRITE_TEXT_ALIGNMENT_CENTER);
                 const std::wstring hint = !indexReady_
@@ -7081,7 +7133,7 @@ private:
                         : hasSearchableText && !settings_.enableWebSearch
                             ? L"Web search is disabled in Settings. Press Esc to clear."
                             : L"Try a shorter name, or press Esc to clear your search.";
-                Text(hint, D2D1::RectF(32.0f, center + 20.0f, width_ - 32.0f, center + 48.0f), hintFormat_.Get(),
+                Text(Tr(hint), D2D1::RectF(32.0f, center + 20.0f, width_ - 32.0f, center + 48.0f), hintFormat_.Get(),
                     Muted(), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             return;
@@ -7099,8 +7151,8 @@ private:
             const bool selected = i == selected_;
             const auto row = D2D1::RectF(8, top, width_ - 12, top + rowHeight - 2);
             if (selected) {
-                Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.10f), 7);
-                brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.035f));
+                Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : IsLightTheme() ? D2D1::ColorF(0xEBF1F8) : ThemeInk(0.10f), 7);
+                brush_->SetColor(ThemeInk(0.035f));
                 target_->DrawRoundedRectangle(D2D1::RoundedRect(row, 7, 7), brush_.Get(), 1);
             }
             const AppEntry& app = apps_[results_[i]];
@@ -7109,7 +7161,7 @@ private:
             if (app.category == takeoff::AppCategory::Calculator) {
                 const auto iconRect = D2D1::RectF(20, top + (rowHeight - 32) / 2, 52, top + (rowHeight + 32) / 2);
                 Fill(iconRect, D2D1::ColorF(0x2563EB), 7);
-                Text(L"=", iconRect, searchFormat_.Get(), D2D1::ColorF(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
+                Text(Tr(L"="), iconRect, searchFormat_.Get(), D2D1::ColorF(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
 
                 const float textLeft = 64.0f;
                 const float rightAnswerWidth = 320.0f;
@@ -7145,11 +7197,11 @@ private:
                 } else {
                     if (app.category == takeoff::AppCategory::Folder) {
                         Fill(iconRect, D2D1::ColorF(0xD97706), 6);
-                        Text(L"F", iconRect, resultFormat_.Get(), D2D1::ColorF(0xFFFFFF),
+                        Text(Tr(L"F"), iconRect, resultFormat_.Get(), D2D1::ColorF(0xFFFFFF),
                             DWRITE_TEXT_ALIGNMENT_CENTER);
                     } else if (app.category == takeoff::AppCategory::File) {
                         Fill(iconRect, D2D1::ColorF(0x4B5563), 6);
-                        Text(L"F", iconRect, resultFormat_.Get(), D2D1::ColorF(0xFFFFFF),
+                        Text(Tr(L"F"), iconRect, resultFormat_.Get(), D2D1::ColorF(0xFFFFFF),
                             DWRITE_TEXT_ALIGNMENT_CENTER);
                     } else {
                         Fill(iconRect, D2D1::ColorF(0x555B71), 6);
@@ -7193,7 +7245,7 @@ private:
                     : (app.category == takeoff::AppCategory::LogAdd ? settings_.logPillLabel.c_str()
                     : (app.category == takeoff::AppCategory::NoteJump ? settings_.vaultSearchPillLabel.c_str()
                     : (app.category == takeoff::AppCategory::WebSearch ? settings_.webSearchPillLabel.c_str() : L"Application"))))))))))))));
-                Text(categoryLabel,
+                Text(Tr(categoryLabel),
                     D2D1::RectF(width_ - 154, top, width_ - 28, top + 40), hintFormat_.Get(),
                     highContrast_ && selected ? textColor : Muted(), DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
@@ -7204,7 +7256,7 @@ private:
             const float offset = (track - thumb) * firstVisible_ /
                 static_cast<float>(results_.size() - visibleRows_);
             Fill(D2D1::RectF(width_ - 6, ResultsTop() + offset, width_ - 3, ResultsTop() + offset + thumb),
-                D2D1::ColorF(1, 1, 1, 0.22f), 1.5f);
+                ThemeInk(0.22f), 1.5f);
         }
     }
 
@@ -7255,36 +7307,6 @@ private:
         return x >= 20.0f && x <= adminWidth;
     }
 
-    // Centre of the footer, the slot the update button and the Pomodoro timer
-    // also use - so it only shows while neither of them does.
-    bool SupportBadgeVisible() const {
-        return settings_.showSupportBadge && page_ == Page::Launcher && !updateAvailable_ && !pomodoro_;
-    }
-
-    D2D1_RECT_F SupportBadgeRect() const {
-        const float cx = width_ / 2.0f;
-        return D2D1::RectF(cx - 42.0f, FooterTop() + 8.0f, cx + 42.0f, height_ - 8.0f);
-    }
-
-    bool PointInSupportBadge(float x, float y) const {
-        if (!SupportBadgeVisible()) return false;
-        const auto rect = SupportBadgeRect();
-        return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-    }
-
-    void DrawSupportBadge() {
-        if (!SupportBadgeVisible()) return;
-        const auto rect = SupportBadgeRect();
-        const bool hovering = mouseKnown_ && PointInSupportBadge(mouseX_, mouseY_);
-        if (hovering && !highContrast_) Fill(rect, D2D1::ColorF(1, 1, 1, 0.06f), 6.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, hovering ? 0.28f : 0.14f));
-        target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 6.0f, 6.0f), brush_.Get(), 1.0f);
-        Text(L"♥", D2D1::RectF(rect.left + 9.0f, rect.top, rect.left + 27.0f, rect.bottom), hintFormat_.Get(),
-            highContrast_ ? Foreground() : D2D1::ColorF(0xF43F5E));
-        Text(L"Support", D2D1::RectF(rect.left + 27.0f, rect.top, rect.right - 4.0f, rect.bottom), hintFormat_.Get(),
-            (hovering || highContrast_) ? Foreground() : Muted());
-    }
-
     void DrawUpdateIndicator() {
         if (!updateAvailable_) return;
         const auto rect = UpdateIndicatorRect();
@@ -7302,7 +7324,7 @@ private:
 
             brush_->SetColor(highContrast_
                 ? Foreground()
-                : (hovering ? D2D1::ColorF(1, 1, 1, 0.40f) : D2D1::ColorF(1, 1, 1, 0.20f)));
+                : (hovering ? ThemeInk(0.40f) : ThemeInk(0.20f)));
             target_->DrawRoundedRectangle(D2D1::RoundedRect(btnRect, 6.0f, 6.0f), brush_.Get(), 1.0f);
 
             const std::wstring_view text = L"Restart to Update";
@@ -7328,7 +7350,7 @@ private:
         layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(text.size())});
 
         const auto color = highContrast_ ? Foreground()
-            : hovering ? D2D1::ColorF(0x9EC5FE) : D2D1::ColorF(0x6EA8FE);
+            : hovering ? Surface(0x9EC5FE, 0x1D4ED8) : Surface(0x6EA8FE, 0x2563EB);
         brush_->SetColor(color);
         target_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush_.Get(),
             D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -7398,22 +7420,22 @@ private:
             D2D1::ColorF(0, 0, 0, 0.35f), 14.0f);
 
         // Modal card surface
-        Fill(card, highContrast_ ? SystemColor(COLOR_WINDOW) : D2D1::ColorF(0x1F1F23), 10.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.16f));
+        Fill(card, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x1F1F23, 0xFFFFFF), 10.0f);
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.16f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
         // Warning badge icon (!)
         const auto pillRect = D2D1::RectF(card.left + 24.0f, card.top + 22.0f, card.left + 46.0f, card.top + 44.0f);
         Fill(pillRect, D2D1::ColorF(0xF59E0B, 0.18f), 11.0f);
-        Text(L"!", pillRect, hintFormat_.Get(), D2D1::ColorF(0xFBBF24), DWRITE_TEXT_ALIGNMENT_CENTER);
+        Text(Tr(L"!"), pillRect, hintFormat_.Get(), D2D1::ColorF(0xFBBF24), DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Header title
-        Text(L"Hotkey Conflict Detected",
+        Text(Tr(L"Hotkey Conflict Detected"),
             D2D1::RectF(card.left + 54.0f, card.top + 20.0f, card.right - 24.0f, card.top + 46.0f),
             resultFormat_.Get(), Foreground(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
         // Description text
-        Text(L"Your launcher hotkey is taken by another application. Lean Launcher cannot listen for this shortcut until changed.",
+        Text(Tr(L"Your launcher hotkey is taken by another application. Lean Launcher cannot listen for this shortcut until changed."),
             D2D1::RectF(card.left + 24.0f, card.top + 54.0f, card.right - 24.0f, card.top + 98.0f),
             hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
@@ -7421,10 +7443,10 @@ private:
         const float boxTop = card.top + 104.0f;
         const auto badgeBox = D2D1::RectF(card.left + 24.0f, boxTop, card.right - 24.0f, boxTop + 40.0f);
         Fill(badgeBox, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(0, 0, 0, 0.25f), 6.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.08f));
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.08f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(badgeBox, 6.0f, 6.0f), brush_.Get(), 0.75f);
 
-        Text(L"Currently assigned:",
+        Text(Tr(L"Currently assigned:"),
             D2D1::RectF(badgeBox.left + 14.0f, badgeBox.top, badgeBox.left + 150.0f, badgeBox.bottom),
             hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
@@ -7437,10 +7459,10 @@ private:
         const bool dismissHover = mouseKnown_ && PointInHotkeyWarningDismiss(mouseX_, mouseY_);
         Fill(dismissRect, highContrast_
             ? (dismissHover ? SystemColor(COLOR_HIGHLIGHT) : SystemColor(COLOR_BTNFACE))
-            : dismissHover ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(1, 1, 1, 0.06f), 6.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.12f));
+            : dismissHover ? ThemeInk(0.12f) : ThemeInk(0.06f), 6.0f);
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.12f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(dismissRect, 6.0f, 6.0f), brush_.Get(), 1.0f);
-        Text(L"Dismiss", dismissRect, hintFormat_.Get(),
+        Text(Tr(L"Dismiss"), dismissRect, hintFormat_.Get(),
             highContrast_ && dismissHover ? SystemColor(COLOR_HIGHLIGHTTEXT) : (dismissHover ? Foreground() : Muted()),
             DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -7450,9 +7472,9 @@ private:
         Fill(settingsRect, highContrast_
             ? (settingsHover ? SystemColor(COLOR_HIGHLIGHT) : SystemColor(COLOR_BTNFACE))
             : settingsHover ? D2D1::ColorF(0x3B82F6) : D2D1::ColorF(0x2563EB), 6.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.20f));
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.20f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(settingsRect, 6.0f, 6.0f), brush_.Get(), 1.0f);
-        Text(L"Change in Settings", settingsRect, hintFormat_.Get(),
+        Text(Tr(L"Change in Settings"), settingsRect, hintFormat_.Get(),
             highContrast_ && settingsHover ? SystemColor(COLOR_HIGHLIGHTTEXT) : D2D1::ColorF(0xFFFFFF),
             DWRITE_TEXT_ALIGNMENT_CENTER);
     }
@@ -7460,8 +7482,9 @@ private:
     void DrawFooter() {
         const float top = FooterTop();
         const float middle = width_ / 2;
-        Fill(D2D1::RectF(1, top, width_ - 1, height_ - 1), D2D1::ColorF(0, 0, 0, 0.10f));
-        Line(1, top, width_ - 1, top, D2D1::ColorF(1, 1, 1, 0.09f));
+        Fill(D2D1::RectF(1, top, width_ - 1, height_ - 1), highContrast_ ? SystemColor(COLOR_WINDOW) :
+            IsLightTheme() ? D2D1::ColorF(0xFFFFFF) : D2D1::ColorF(0, 0, 0, 0.10f));
+        Line(1, top, width_ - 1, top, IsLightTheme() && !highContrast_ ? D2D1::ColorF(0xE9ECF2) : ThemeInk(0.09f));
         if (!status_.empty()) {
             Text(status_, D2D1::RectF(12, top, middle - 12, height_), hintFormat_.Get(), Muted(),
                 DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -7473,57 +7496,57 @@ private:
         } else if (HasResult()) {
             const AppEntry& app = apps_[results_[selected_]];
             if (app.category == takeoff::AppCategory::Calculator) {
-                Text(L"Copy result", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Copy result"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::TaskAdd) {
-                Text(L"Add task", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Add task"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::NoteAdd) {
-                Text(L"Add to note", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Add to note"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::LogAdd) {
-                Text(L"Add log entry", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Add log entry"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::NoteJump) {
-                Text(L"Open in Obsidian", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Open in Obsidian"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::Url) {
-                Text(L"Open URL", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Open URL"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::Window) {
-                Text(L"Switch", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Switch"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"↵", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::Snippet) {
-                Text(L"Insert", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Insert"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::Command) {
-                Text(L"Run command", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Run command"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else if (app.category == takeoff::AppCategory::WebSearch) {
-                Text(L"Search in browser", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Search in browser"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted());
                 Key(L"\u21B5", 96, top + (kFooterHeight - 22) / 2, 24);
             } else {
                 const bool adminHover = mouseKnown_ && PointInAdminAction(mouseX_, mouseY_);
-                Text(L"Open as Administrator", D2D1::RectF(24, top, 156, height_),
+                Text(Tr(L"Open as Administrator"), D2D1::RectF(24, top, 156, height_),
                     hintFormat_.Get(), (adminHover || actionsOpen_) ? Foreground() : Muted());
                 if (settings_.administratorHotkey.disabled) {
-                    Text(L"Disabled", D2D1::RectF(160, top, 286, height_), hintFormat_.Get(), Muted(),
+                    Text(Tr(L"Disabled"), D2D1::RectF(160, top, 286, height_), hintFormat_.Get(), Muted(),
                         DWRITE_TEXT_ALIGNMENT_CENTER);
                 } else {
                     const std::wstring adminLabel =
                         quicklaunch::FormatAdminBinding(settings_.administratorHotkey);
                     float x = 160 + DrawKeyBadges(adminLabel, 160, top + kFooterHeight / 2);
-                    Text(L"/", D2D1::RectF(x + 2, top, x + 16, height_), hintFormat_.Get(), Muted(),
+                    Text(Tr(L"/"), D2D1::RectF(x + 2, top, x + 16, height_), hintFormat_.Get(), Muted(),
                         DWRITE_TEXT_ALIGNMENT_CENTER);
                     MouseKey(x + 20, top + 10, adminHover);
                 }
@@ -7534,16 +7557,15 @@ private:
                 quicklaunch::FormatBinding(settings_.actionsHotkey);
             const float badges = KeyBadgesWidth(actionsLabel);
             DrawKeyBadges(actionsLabel, width_ - 20 - badges, top + kFooterHeight / 2);
-            Text(L"Actions", D2D1::RectF(middle, top, width_ - 30 - badges, height_),
+            Text(Tr(L"Actions"), D2D1::RectF(middle, top, width_ - 30 - badges, height_),
                 hintFormat_.Get(), actionsOpen_ ? Foreground() : Muted(),
                 DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
         if (results_.empty() && !takeoff::Normalize(input_.text).empty() && settings_.enableWebSearch) {
-            Text(L"Search " + settings_.webSearchEngineName, D2D1::RectF(middle, top, width_ - 58, height_),
+            Text(std::wstring(Tr(L"Search ")) + settings_.webSearchEngineName, D2D1::RectF(middle, top, width_ - 58, height_),
                 hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_TRAILING);
             Key(L"↵", width_ - 48, top + (kFooterHeight - 22) / 2, 28);
         }
-        DrawSupportBadge();
         if (updateAvailable_) {
             DrawUpdateIndicator();
         } else if (pomodoro_ && page_ == Page::Launcher) {
@@ -7558,8 +7580,8 @@ private:
         const auto rect = ActionsRect();
         Fill(D2D1::RectF(rect.left - 4, rect.top - 2, rect.right + 4, rect.bottom + 5),
             D2D1::ColorF(0, 0, 0, 0.25f), 10);
-        Fill(rect, highContrast_ ? SystemColor(COLOR_WINDOW) : D2D1::ColorF(0x303033), 8);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.16f));
+        Fill(rect, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x303033, 0xFFFFFF), 8);
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.16f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 8, 8), brush_.Get());
         const AppEntry& app = apps_[results_[selected_]];
         Text(app.name,
@@ -7603,9 +7625,9 @@ private:
             const float top = rect.top + 32 + i * 36;
             const auto row = D2D1::RectF(rect.left + 6, top, rect.right - 6, top + 34);
             if (i == actionSelected_) {
-                Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.09f), 5);
+                Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : ThemeInk(0.09f), 5);
             }
-            Text(labels[i], D2D1::RectF(row.left + 8, row.top, row.right - 38, row.bottom),
+            Text(Tr(labels[i]), D2D1::RectF(row.left + 8, row.top, row.right - 38, row.bottom),
                 hintFormat_.Get(), highContrast_ && i == actionSelected_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground());
             if (i == actionSelected_) Key(L"\u21B5", row.right - 30, top + 6, 23);
         }
@@ -7615,7 +7637,7 @@ private:
         const auto track = D2D1::RectF(right - 38, centerY - 10, right, centerY + 10);
         Fill(track, highContrast_
                 ? SystemColor(enabled ? COLOR_HIGHLIGHT : COLOR_BTNFACE)
-                : enabled ? D2D1::ColorF(0x6EA8FE) : D2D1::ColorF(1, 1, 1, 0.13f),
+                : enabled ? Surface(0x6EA8FE, 0x2563EB) : ThemeInk(0.13f),
             10);
         const float knobX = enabled ? right - 10 : right - 28;
         Fill(D2D1::RectF(knobX - 7, centerY - 7, knobX + 7, centerY + 7),
@@ -7627,11 +7649,11 @@ private:
     // caret and selection (same approach as DrawSearch). The caret is steady:
     // the blink timer only runs on the launcher page.
     void DrawSettingsEditField(float top) {
-        const float left = 32, right = width_ - 36;
-        const auto color = highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : D2D1::ColorF(0x6EA8FE);
+        const float left = 40, right = width_ - 40;
+        const auto color = highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : Surface(0x6EA8FE, 0x2563EB);
         Fill(D2D1::RectF(left - 8, top + 7, right + 8, top + kSettingsRowHeight - 7),
-            highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(0, 0, 0, 0.28f), 5.0f);
-        auto layout = Layout(settingsEdit_.text, hintFormat_.Get(), 32768, kSettingsRowHeight);
+            highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(0, 0, 0, IsLightTheme() ? 0.045f : 0.28f), 5.0f);
+        auto layout = Layout(settingsEdit_.text, SettingsHintFormat(), 32768, kSettingsRowHeight);
         if (!layout) return;
         float caret = 0, y = 0;
         DWRITE_HIT_TEST_METRICS hit{};
@@ -7671,10 +7693,10 @@ private:
         std::wstring_view description, std::wstring_view value = {}, bool toggle = false,
         bool enabled = false, bool plainValue = false, bool editable = false) {
         const bool selected = (index == settingsSelected_);
-        const auto row = D2D1::RectF(18, top + 1, width_ - 18, top + kSettingsRowHeight - 1);
+        const auto row = D2D1::RectF(26, top + 2, width_ - 26, top + kSettingsRowHeight - 2);
         if (selected) {
             Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) :
-                D2D1::ColorF(1, 1, 1, 0.08f), 6.0f);
+                IsLightTheme() ? D2D1::ColorF(0xF5F7FA) : ThemeInk(0.08f), 7.0f);
         } else if (index == recordingRow_ || index == editingRow_) {
             Fill(row, D2D1::ColorF(0x3B82F6, 0.12f), 6.0f);
         }
@@ -7684,26 +7706,32 @@ private:
         // The edit field takes the whole row, so the title and description step aside.
         const bool editingThisRow = editable && index == editingRow_ && index != recordingRow_;
         if (!editingThisRow) {
-            Text(title, D2D1::RectF(32, top + 4, width_ - 260, top + 26),
-                resultFormat_.Get(), primary);
-            Text(description, D2D1::RectF(32, top + 24, width_ - 260, top + 44),
-                hintFormat_.Get(), secondary);
+            Text(Tr(title), D2D1::RectF(40, top + 8, width_ - 260, top + 28),
+                SettingsTitleFormat(), primary);
+            Text(Tr(description), D2D1::RectF(40, top + 30, width_ - 260, top + 48),
+                SettingsHintFormat(), secondary);
         }
 
         if (toggle) {
-            DrawToggle(width_ - 36, top + kSettingsRowHeight / 2, enabled);
+            DrawToggle(width_ - 40, top + kSettingsRowHeight / 2, enabled);
         } else if (index == recordingRow_) {
-            Text(L"Press keys\u2026", D2D1::RectF(width_ - 240, top, width_ - 36, top + kSettingsRowHeight),
-                hintFormat_.Get(), highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : D2D1::ColorF(0x6EA8FE),
+            Text(Tr(L"Press keys\u2026"), D2D1::RectF(width_ - 240, top, width_ - 36, top + kSettingsRowHeight),
+                hintFormat_.Get(), highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : Surface(0x6EA8FE, 0x2563EB),
                 DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else if (editingThisRow) {
             DrawSettingsEditField(top);
         } else if (plainValue || editable) {
-            Text(value, D2D1::RectF(width_ - 260, top, width_ - 36, top + kSettingsRowHeight),
-                hintFormat_.Get(), secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            const bool selector = index == kRowLanguage || index == kRowTheme;
+            Text(editable ? std::wstring_view(value) : Tr(value), D2D1::RectF(width_ - 260, top, width_ - (selector ? 64.0f : 40.0f), top + kSettingsRowHeight),
+                SettingsHintFormat(), secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else {
             const float badgesW = KeyBadgesWidth(value);
-            DrawKeyBadges(value, width_ - 36 - badgesW, top + kSettingsRowHeight / 2);
+            DrawKeyBadges(value, width_ - 40 - badgesW, top + kSettingsRowHeight / 2);
+        }
+        if (index == kRowLanguage || index == kRowTheme) {
+            const float cy = top + kSettingsRowHeight / 2;
+            Line(width_ - 48, cy - 2, width_ - 44, cy + 2, Muted(), 1.0f);
+            Line(width_ - 44, cy + 2, width_ - 40, cy - 2, Muted(), 1.0f);
         }
     }
 
@@ -7905,8 +7933,8 @@ private:
         const float listHeight = static_cast<float>(visibleCount) * kVaultDropdownItemHeight;
         const auto listRect = D2D1::RectF(16, listTop, width_ - 16, listTop + listHeight);
 
-        Fill(listRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(0x1C1C1E, 0.98f), 8.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.14f));
+        Fill(listRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : Surface(0x1C1C1E, 0xFFFFFF, 0.98f), 8.0f);
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.14f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(listRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
         for (int slot = 0; slot < visibleCount; ++slot) {
@@ -7917,7 +7945,7 @@ private:
             const float itemRight = scrollable ? width_ - 24.0f : width_ - 18.0f;
             if (highlighted) {
                 Fill(D2D1::RectF(18, itemTop + 1, itemRight, itemTop + kVaultDropdownItemHeight - 1),
-                    highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.10f), 5.0f);
+                    highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : ThemeInk(0.10f), 5.0f);
             }
             const auto textColor = highContrast_ && highlighted ? SystemColor(COLOR_HIGHLIGHTTEXT)
                 : current ? Foreground() : Muted();
@@ -7925,7 +7953,7 @@ private:
                 D2D1::RectF(32, itemTop, itemRight - 20.0f, itemTop + kVaultDropdownItemHeight),
                 hintFormat_.Get(), textColor);
             if (current) {
-                Text(L"✓", D2D1::RectF(itemRight - 20.0f, itemTop, itemRight, itemTop + kVaultDropdownItemHeight),
+                Text(Tr(L"✓"), D2D1::RectF(itemRight - 20.0f, itemTop, itemRight, itemTop + kVaultDropdownItemHeight),
                     hintFormat_.Get(), textColor, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
@@ -7942,7 +7970,7 @@ private:
             const float thumbTop = trackTop + (trackHeight - thumbHeight) *
                 (maxScroll > 0 ? static_cast<float>(vaultDropdownScroll_) / static_cast<float>(maxScroll) : 0.0f);
             const auto thumbRect = D2D1::RectF(width_ - 21.0f, thumbTop, width_ - 18.0f, thumbTop + thumbHeight);
-            Fill(thumbRect, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.22f), 1.5f);
+            Fill(thumbRect, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : ThemeInk(0.22f), 1.5f);
         }
         target_->PopAxisAlignedClip();
     }
@@ -7964,8 +7992,8 @@ private:
         const float listHeight = static_cast<float>(itemCount) * kVaultDropdownItemHeight;
         const auto listRect = D2D1::RectF(16, listTop, width_ - 16, listTop + listHeight);
 
-        Fill(listRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(0x1C1C1E, 0.98f), 8.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.14f));
+        Fill(listRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : Surface(0x1C1C1E, 0xFFFFFF, 0.98f), 8.0f);
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.14f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(listRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
         const int activePreset = takeoff::FindWebSearchPresetIndex(settings_.webSearchUrlTemplate);
@@ -7976,14 +8004,14 @@ private:
             const std::wstring_view name = (i < presetCount) ? takeoff::kWebSearchPresets[i].name : L"Custom";
             if (highlighted) {
                 Fill(D2D1::RectF(18, itemTop + 1, width_ - 18, itemTop + kVaultDropdownItemHeight - 1),
-                    highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.10f), 5.0f);
+                    highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : ThemeInk(0.10f), 5.0f);
             }
             const auto textColor = highContrast_ && highlighted ? SystemColor(COLOR_HIGHLIGHTTEXT)
                 : current ? Foreground() : Muted();
             Text(name, D2D1::RectF(32, itemTop, width_ - 44, itemTop + kVaultDropdownItemHeight),
                 hintFormat_.Get(), textColor);
             if (current) {
-                Text(L"✓", D2D1::RectF(width_ - 44, itemTop, width_ - 24, itemTop + kVaultDropdownItemHeight),
+                Text(Tr(L"✓"), D2D1::RectF(width_ - 44, itemTop, width_ - 24, itemTop + kVaultDropdownItemHeight),
                     hintFormat_.Get(), textColor, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
@@ -8003,8 +8031,8 @@ private:
         const float listHeight = static_cast<float>(kQuickOpenTargetCount) * kVaultDropdownItemHeight;
         const auto listRect = D2D1::RectF(16, listTop, width_ - 16, listTop + listHeight);
 
-        Fill(listRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(0x1C1C1E, 0.98f), 8.0f);
-        brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.14f));
+        Fill(listRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : Surface(0x1C1C1E, 0xFFFFFF, 0.98f), 8.0f);
+        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.14f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(listRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
         for (int i = 0; i < kQuickOpenTargetCount; ++i) {
@@ -8013,14 +8041,14 @@ private:
             const bool current = (i == settings_.quickOpenTarget);
             if (highlighted) {
                 Fill(D2D1::RectF(18, itemTop + 1, width_ - 18, itemTop + kVaultDropdownItemHeight - 1),
-                    highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.10f), 5.0f);
+                    highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : ThemeInk(0.10f), 5.0f);
             }
             const auto textColor = highContrast_ && highlighted ? SystemColor(COLOR_HIGHLIGHTTEXT)
                 : current ? Foreground() : Muted();
-            Text(QuickOpenTargetLabel(i), D2D1::RectF(32, itemTop, width_ - 44, itemTop + kVaultDropdownItemHeight),
+            Text(Tr(QuickOpenTargetLabel(i)), D2D1::RectF(32, itemTop, width_ - 44, itemTop + kVaultDropdownItemHeight),
                 hintFormat_.Get(), textColor);
             if (current) {
-                Text(L"\u2713", D2D1::RectF(width_ - 44, itemTop, width_ - 24, itemTop + kVaultDropdownItemHeight),
+                Text(Tr(L"\u2713"), D2D1::RectF(width_ - 44, itemTop, width_ - 24, itemTop + kVaultDropdownItemHeight),
                     hintFormat_.Get(), textColor, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
@@ -8039,20 +8067,26 @@ private:
 
         auto drawCard = [this, offsetY](std::wstring_view header, float headerY, float cardY, int count) {
             // Section title
-            Text(header, D2D1::RectF(24, headerY + offsetY, width_ - 24, headerY + 18.0f + offsetY),
-                hintFormat_.Get(), Muted());
+            Text(Tr(header), D2D1::RectF(28, headerY + offsetY, width_ - 28, headerY + 18.0f + offsetY),
+                SettingsHintFormat(), Muted());
 
             // Card container background
             const float cardHeight = count * kSettingsRowHeight;
-            const auto cardRect = D2D1::RectF(16, cardY + offsetY, width_ - 16, cardY + cardHeight + offsetY);
-            Fill(cardRect, highContrast_ ? SystemColor(COLOR_BTNFACE) : D2D1::ColorF(1, 1, 1, 0.035f), 8.0f);
-            brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.07f));
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
+            const auto cardRect = D2D1::RectF(24, cardY + offsetY, width_ - 24, cardY + cardHeight + offsetY);
+            if (IsLightTheme() && !highContrast_) {
+                Fill(D2D1::RectF(cardRect.left, cardRect.top + 1.5f, cardRect.right, cardRect.bottom + 1.5f),
+                    D2D1::ColorF(0x20334D, 0.035f), 10.0f);
+            }
+            Fill(cardRect, highContrast_ ? SystemColor(COLOR_BTNFACE) :
+                IsLightTheme() ? D2D1::ColorF(0xFFFFFF) : ThemeInk(0.035f), 10.0f);
+            brush_->SetColor(highContrast_ ? Foreground() :
+                IsLightTheme() ? D2D1::ColorF(0xE5E9F0) : ThemeInk(0.07f));
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
             // Row dividers inside card
             for (int i = 1; i < count; ++i) {
                 const float divY = cardY + i * kSettingsRowHeight + offsetY;
-                Line(28, divY, width_ - 28, divY, D2D1::ColorF(1, 1, 1, 0.045f));
+                Line(25, divY, width_ - 25, divY, IsLightTheme() && !highContrast_ ? D2D1::ColorF(0xF0F2F5) : ThemeInk(0.045f));
             }
         };
 
@@ -8067,6 +8101,12 @@ private:
         const auto rowY = [&](int row) { return SettingsRowTop(row) + offsetY; };
 
         if (settingsCategory_ == SettingsCategory::General) {
+            DrawSettingsRow(kRowLanguage, rowY(kRowLanguage), L"Interface language",
+                L"Click or press Enter to switch between English and Chinese",
+                settings_.language == leanlauncher::appearance::Language::Chinese ? L"简体中文" : L"English", false, false, true);
+            DrawSettingsRow(kRowTheme, rowY(kRowTheme), L"Theme",
+                L"Click or press Enter to switch between light and dark",
+                Tr(IsLightTheme() ? L"Light" : L"Dark"), false, false, true);
             DrawSettingsRow(0, rowY(0), L"Open Lean Launcher",
                 L"Global shortcut that opens or closes the launcher",
                 quicklaunch::FormatBinding(settings_.launcherHotkey));
@@ -8087,8 +8127,6 @@ private:
                 L"Close with Esc, the hotkey or by launching something", {}, true, settings_.keepOpenOnFocusLoss);
             DrawSettingsRow(kRowRestoreLastQuery, rowY(kRowRestoreLastQuery), L"Remember last search",
                 L"Reopen with your previous search selected, so typing replaces it", {}, true, settings_.restoreLastQuery);
-            DrawSettingsRow(kRowShowSupportBadge, rowY(kRowShowSupportBadge), L"Show support badge",
-                L"The small heart in the footer that links to the shop page", {}, true, settings_.showSupportBadge);
             DrawSettingsRow(kRowAboutExportSettings, rowY(kRowAboutExportSettings), L"Export settings...",
                 L"Save your settings to a file, to move them to another PC", {}, false, false, true);
             DrawSettingsRow(kRowAboutImportSettings, rowY(kRowAboutImportSettings),
@@ -8100,7 +8138,7 @@ private:
             DrawSettingsRow(7, rowY(7), L"File search",
                 L"Search files and folders on your computer", {}, true, settings_.enableFileSearch);
             DrawSettingsRow(8, rowY(8), L"Web search",
-                L"Open " + settings_.webSearchEngineName + L" when no results match your query",
+                std::wstring(Tr(L"Open ")) + settings_.webSearchEngineName + std::wstring(Tr(L" when no results match your query")),
                 {}, true, settings_.enableWebSearch);
             DrawSettingsRow(kRowWebSearchEngine, rowY(kRowWebSearchEngine), L"Search engine",
                 webSearchDropdownOpen_ ? L"Tap to collapse"
@@ -8110,7 +8148,7 @@ private:
                 L"Type this followed by a space to show only files and folders",
                 settings_.fileSearchPrefix, false, false, false, true);
             DrawSettingsRow(kRowWebSearchPrefix, rowY(kRowWebSearchPrefix), L"Web search prefix",
-                L"Type this followed by a space to force a \"" + settings_.webSearchEngineName + L"\" search",
+                std::wstring(Tr(L"Type this followed by a space to force a \"")) + settings_.webSearchEngineName + std::wstring(Tr(L"\" search")),
                 settings_.webSearchPrefix, false, false, false, true);
             DrawSettingsRow(kRowAppSearchPrefix, rowY(kRowAppSearchPrefix), L"App search prefix",
                 L"Type this followed by a space to show only installed apps",
@@ -8201,7 +8239,7 @@ private:
             Text(std::wstring(L"Lean Launcher v") + takeoff::kAppVersion,
                 D2D1::RectF(24, 16.0f + offsetY, width_ - 24, 34.0f + offsetY),
                 resultFormat_.Get(), Foreground());
-            Text(L"Made by LeanProductivity - Sascha D. Kasper",
+            Text(Tr(L"Made by LeanProductivity - Sascha D. Kasper"),
                 D2D1::RectF(24, 38.0f + offsetY, width_ - 24, 56.0f + offsetY),
                 hintFormat_.Get(), Muted());
 
@@ -8239,8 +8277,8 @@ private:
             for (int i = 0; i < 2; ++i) {
                 const float lineTop = AboutIndexCardTop() + i * kSettingsRowHeight + offsetY;
                 const auto lineRect = D2D1::RectF(32, lineTop, width_ - 32, lineTop + kSettingsRowHeight);
-                Text(indexLines[i].first, lineRect, resultFormat_.Get(), Foreground());
-                Text(*indexLines[i].second, lineRect, hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+                Text(Tr(indexLines[i].first), lineRect, resultFormat_.Get(), Foreground());
+                Text(Tr(*indexLines[i].second), lineRect, hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
         }
 
@@ -8259,31 +8297,40 @@ private:
             const auto thumbRect = D2D1::RectF(width_ - 7.0f, thumbTop, width_ - 3.0f, thumbTop + thumbHeight);
             Fill(thumbRect, highContrast_
                 ? SystemColor(COLOR_HIGHLIGHT)
-                : (settingsDraggingScroll_ ? D2D1::ColorF(1, 1, 1, 0.35f) : D2D1::ColorF(1, 1, 1, 0.18f)),
+                : (settingsDraggingScroll_ ? ThemeInk(0.35f) : ThemeInk(0.18f)),
                 2.0f);
         }
 
         // Fixed header drawn above scrollable content (subtle translucent tint - NO BLACK BARS!)
         Fill(D2D1::RectF(1, 1, width_ - 1, kSettingsHeaderHeight), highContrast_ ? SystemColor(COLOR_WINDOW) :
-            D2D1::ColorF(0, 0, 0, 0.10f));
+            IsLightTheme() ? D2D1::ColorF(0xFFFFFF) : D2D1::ColorF(0, 0, 0, 0.10f));
         Line(1, kSettingsHeaderHeight, width_ - 1, kSettingsHeaderHeight,
-            D2D1::ColorF(1, 1, 1, 0.07f));
+            IsLightTheme() && !highContrast_ ? D2D1::ColorF(0xE9ECF2) : ThemeInk(0.07f));
 
         // Back button with subtle hover feedback
-        const auto backRect = D2D1::RectF(12.0f, 8.0f, 42.0f, 38.0f);
+        const auto backRect = D2D1::RectF(12.0f, 11.0f, 42.0f, 41.0f);
         const bool backHover = mouseKnown_ && mouseX_ >= backRect.left && mouseX_ <= backRect.right && mouseY_ >= backRect.top && mouseY_ <= backRect.bottom;
         if (backHover) {
-            Fill(backRect, D2D1::ColorF(1, 1, 1, 0.08f), 6.0f);
+            Fill(backRect, ThemeInk(0.08f), 6.0f);
         }
         const auto arrowColor = backHover ? Foreground() : Muted();
-        Line(21, 23, 33, 23, arrowColor, 1.6f);
-        Line(21, 23, 26, 18, arrowColor, 1.6f);
-        Line(21, 23, 26, 28, arrowColor, 1.6f);
+        Line(21, 26, 33, 26, arrowColor, 1.6f);
+        Line(21, 26, 26, 21, arrowColor, 1.6f);
+        Line(21, 26, 26, 31, arrowColor, 1.6f);
 
         // Header title
-        Text(L"Settings", D2D1::RectF(48, 0, 150, kSettingsHeaderHeight),
-            resultFormat_.Get(), Foreground());
+        Text(Tr(L"Settings"), D2D1::RectF(48, 0, 150, kSettingsHeaderHeight),
+            SettingsTitleFormat(), Foreground());
 
+        // One restrained segmented surface, with a white selected tab.
+        if (IsLightTheme() && !highContrast_) {
+            const auto first = CategoryTabRect(kSettingsCategories[0]);
+            const auto last = CategoryTabRect(kSettingsCategories[std::size(kSettingsCategories) - 1]);
+            const auto strip = D2D1::RectF(first.left - 4, first.top - 3, last.right + 4, last.bottom + 3);
+            Fill(strip, D2D1::ColorF(0xF1F3F6), 15.0f);
+            brush_->SetColor(D2D1::ColorF(0xE9ECF1));
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(strip, 15.0f, 15.0f), brush_.Get(), 0.75f);
+        }
         // Category tabs
         for (std::size_t i = 0; i < std::size(kSettingsCategories); ++i) {
             const auto cat = kSettingsCategories[i];
@@ -8291,13 +8338,13 @@ private:
             const bool active = (settingsCategory_ == cat);
             const bool tabHover = mouseKnown_ && mouseX_ >= tabRect.left && mouseX_ <= tabRect.right && mouseY_ >= tabRect.top && mouseY_ <= tabRect.bottom;
             if (active) {
-                Fill(tabRect, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : D2D1::ColorF(1, 1, 1, 0.12f), 12.0f);
-                brush_->SetColor(highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : D2D1::ColorF(1, 1, 1, 0.20f));
+                Fill(tabRect, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : IsLightTheme() ? D2D1::ColorF(0xFFFFFF) : ThemeInk(0.12f), 12.0f);
+                brush_->SetColor(highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : IsLightTheme() ? D2D1::ColorF(0xE8ECF2) : ThemeInk(0.20f));
                 target_->DrawRoundedRectangle(D2D1::RoundedRect(tabRect, 12.0f, 12.0f), brush_.Get(), 1.0f);
             } else if (tabHover) {
-                Fill(tabRect, D2D1::ColorF(1, 1, 1, 0.06f), 12.0f);
+                Fill(tabRect, ThemeInk(0.06f), 12.0f);
             }
-            Text(kSettingsCategoryLabels[i], tabRect, hintFormat_.Get(),
+            Text(Tr(kSettingsCategoryLabels[i]), tabRect, SettingsHintFormat(),
                 active ? (highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground()) : (tabHover ? Foreground() : Muted()),
                 DWRITE_TEXT_ALIGNMENT_CENTER);
         }
@@ -8309,29 +8356,33 @@ private:
         const bool resetHighlight = resetSelected || resetHover;
         Fill(resetRect, highContrast_
             ? (resetHighlight ? SystemColor(COLOR_HIGHLIGHT) : SystemColor(COLOR_BTNFACE))
-            : resetHighlight ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(1, 1, 1, 0.04f), 5.0f);
+            : IsLightTheme() ? D2D1::ColorF(resetHighlight ? 0xEDF1F6 : 0xF6F8FB) : resetHighlight ? ThemeInk(0.10f) : ThemeInk(0.04f), 6.0f);
         brush_->SetColor(highContrast_
             ? (resetHighlight ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground())
-            : resetHighlight ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(1, 1, 1, 0.10f));
+            : IsLightTheme() ? D2D1::ColorF(0xE1E6EE) : resetHighlight ? ThemeInk(0.22f) : ThemeInk(0.10f));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(resetRect, 5.0f, 5.0f), brush_.Get(), 1.0f);
-        Text(L"Reset to default", resetRect, hintFormat_.Get(),
+        Text(Tr(L"Reset to default"), resetRect, SettingsHintFormat(),
             highContrast_ && resetHighlight ? SystemColor(COLOR_HIGHLIGHTTEXT) : (resetHighlight ? Foreground() : Muted()),
             DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Fixed footer drawn above scrollable content (subtle translucent tint - NO BLACK BARS!)
         const float top = FooterTop();
         Fill(D2D1::RectF(1, top, width_ - 1, height_ - 1), highContrast_ ? SystemColor(COLOR_WINDOW) :
-            D2D1::ColorF(0, 0, 0, 0.10f));
-        Line(1, top, width_ - 1, top, D2D1::ColorF(1, 1, 1, 0.07f));
+            IsLightTheme() ? D2D1::ColorF(0xFFFFFF) : D2D1::ColorF(0, 0, 0, 0.10f));
+        Line(1, top, width_ - 1, top, IsLightTheme() && !highContrast_ ? D2D1::ColorF(0xE9ECF2) : ThemeInk(0.07f));
         const std::wstring footerMsg = !settingsStatus_.empty() ? settingsStatus_
             : recordingRow_ >= 0
                 ? (recordingRow_ >= 2
                     ? L"Press keys \u00B7 Backspace to disable \u00B7 Esc to cancel"
                     : L"Press keys \u00B7 Esc to cancel")
                 : L"Changes are saved automatically";
-        Text(footerMsg,
-            D2D1::RectF(18, top, width_ - 18, height_), hintFormat_.Get(), Muted(),
-            DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (IsLightTheme() && !highContrast_ && settingsStatus_.empty() && recordingRow_ < 0) {
+            Fill(D2D1::RectF(24, top + kFooterHeight / 2 - 3, 30, top + kFooterHeight / 2 + 3),
+                D2D1::ColorF(0x10B981), 3.0f);
+        }
+        Text(Tr(footerMsg),
+            D2D1::RectF(IsLightTheme() ? 38.0f : 18.0f, top, width_ - 124, height_), SettingsHintFormat(), Muted(),
+            IsLightTheme() ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_CENTER);
         const std::wstring versionText = std::wstring(L"v") + takeoff::kAppVersion;
         Text(versionText,
             D2D1::RectF(width_ - 120, top, width_ - 20, height_), hintFormat_.Get(), Muted(),
@@ -8348,7 +8399,7 @@ private:
         if (EnsureTarget()) {
             target_->BeginDraw();
             target_->Clear(highContrast_ ? SystemColor(COLOR_WINDOW) :
-                acrylic_ ? D2D1::ColorF(0x171719, 0.66f) : D2D1::ColorF(0x252527));
+                IsLightTheme() ? D2D1::ColorF(0xF8F9FB) : acrylic_ ? D2D1::ColorF(0x171719, 0.66f) : D2D1::ColorF(0x252527));
             if (page_ == Page::Settings) {
                 DrawSettings();
             } else {
@@ -8361,7 +8412,7 @@ private:
                     DrawHotkeyWarningModal();
                 }
             }
-            brush_->SetColor(highContrast_ ? Foreground() : D2D1::ColorF(1, 1, 1, 0.24f));
+            brush_->SetColor(highContrast_ ? Foreground() : IsLightTheme() ? D2D1::ColorF(0xDDE3EC) : ThemeInk(0.24f));
             target_->DrawRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, width_ + panelWidth_ - 0.5f, height_ - 0.5f), 8, 8),
                 brush_.Get(), 1);
@@ -8386,6 +8437,7 @@ private:
     ComPtr<ID2D1HwndRenderTarget> target_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<IDWriteTextFormat> searchFormat_, resultFormat_, hintFormat_, calcResultFormat_;
+    ComPtr<IDWriteTextFormat> chineseSettingsTitleFormat_, chineseSettingsHintFormat_;
     ComPtr<IDWriteTextFormat> previewMonoFormat_;  // US-045: Text files in the preview panel
     std::unordered_map<std::wstring, IconEntry> iconCache_;
     std::thread iconThread_;
@@ -8517,7 +8569,6 @@ private:
     uint64_t lastUpdateCheck_ = 0;
     std::wstring releasesUrl_ = takeoff::kDefaultReleasesUrl;
     std::wstring apiHost_ = takeoff::kDefaultApiHost;
-    bool supportHovered_ = false;
     std::wstring apiPath_ = takeoff::kDefaultApiPath;
     std::thread indexWorkerThread_;
     HANDLE indexStopEvent_ = nullptr;

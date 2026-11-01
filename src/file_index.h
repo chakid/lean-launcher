@@ -273,7 +273,7 @@ public:
         if (path.empty()) return result;
         std::error_code ec;
         if (!std::filesystem::exists(path, ec)) return result;
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(std::filesystem::path(path), std::ios::binary);
         if (!file) return result;
         std::ostringstream ss;
         ss << file.rdbuf();
@@ -341,7 +341,7 @@ public:
         std::error_code ec;
         if (std::filesystem::exists(path, ec)) return true;
         std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!out) return false;
         const std::string utf8Header = WideToUtf8Bytes(kExclusionsFileHeader);
         out << utf8Header;
@@ -486,7 +486,7 @@ public:
             snapshot = snapshot_;
             poolSize = pool_.Size();
         }
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!out) return false;
 
         WriteRaw(out, kCacheMagic);
@@ -535,7 +535,7 @@ public:
     }
 
     bool LoadIndexCache(const std::wstring& path) {
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(std::filesystem::path(path), std::ios::binary);
         if (!in) return false;
 
         uint32_t magic = 0, version = 0;

@@ -1,5 +1,11 @@
 <h1 align="center">Lean Launcher</h1>
 
+> **Local edition: English / 简体中文 + Light / Dark.** Open Settings → General → Appearance.
+> Click a row or select it with ↑/↓ and press Enter to switch; preferences apply immediately and save automatically.
+> See [中文使用说明与验证记录](docs/appearance.md) for this edition's build and test details. The upstream size/performance figures below are not measurements of this local build.
+>
+> **Local r2:** roomier Chinese settings, an opaque light theme with white cards, and app-name pinyin search (`wx`, `Wx`, `weixin` → 微信). This revision was compiled only; functional testing is left to the user as requested.
+
 [![Release](https://img.shields.io/github/release/sdkasper/lean-launcher?style=flat-square&labelColor=000000&color=25D0F7)](https://github.com/sdkasper/lean-launcher/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&labelColor=000000&logo=windows&logoColor=0078D6)](#build-from-source)
 [![Obsidian](https://img.shields.io/badge/Obsidian-optional-A991D4?style=flat-square&labelColor=000000&logo=obsidian&logoColor=A991D4)](#obsidian-integration)

@@ -78,7 +78,9 @@
   <ItemGroup>
     <ClInclude Include="src\launcher.h" />
     <ClInclude Include="src\search.h" />
+    <ClInclude Include="src\pinyin.h" />
     <ClInclude Include="src\settings.h" />
+    <ClInclude Include="src\appearance.h" />
     <ClInclude Include="src\updates.h" />
     <ClInclude Include="src\sha256.h" />
     <ClInclude Include="src\sha512.h" />
@@ -91,6 +93,8 @@
     <ClInclude Include="src\expander.h" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="src\translations.inc" />
+    <None Include="src\pinyin_data.inc" />
     <Manifest Include="src\LeanLauncher.manifest" />
   </ItemGroup>
   <ItemGroup>
