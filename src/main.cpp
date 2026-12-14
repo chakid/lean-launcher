@@ -128,6 +128,7 @@ struct AppEntry {
     bool inert = false;
     // Title for a calculator-style row, e.g. "Conversion - US units ..." (US-047).
     std::wstring note;
+    std::wstring shortcutPath;
 };
 
 struct RankedResult {
@@ -637,6 +638,12 @@ std::vector<AppEntry> BuildAppIndex() {
         knownFolderPath = nullptr;
     }
 
+    // Preserve the actual shortcut even if deduplication or a system override changes the launch path.
+    std::unordered_map<std::wstring, std::wstring> shortcuts;
+    for (const auto& app : apps) {
+        if (_wcsicmp(PathFindExtensionW(app.path.c_str()), L".lnk") == 0)
+            shortcuts.emplace(app.normalizedName, app.path);
+    }
     std::unordered_set<std::wstring> seenNames;
     std::unordered_set<std::wstring> seenPaths;
     std::vector<AppEntry> uniqueApps;
@@ -652,6 +659,11 @@ std::vector<AppEntry> BuildAppIndex() {
         }
     }
     AddSystemItems(uniqueApps);
+    for (auto& app : uniqueApps) {
+        if (app.category != AppCategory::System && app.path.rfind(L"shell:AppsFolder", 0) != 0) continue;
+        auto it = shortcuts.find(app.normalizedName);
+        if (it != shortcuts.end()) app.shortcutPath = it->second;
+    }
     std::sort(uniqueApps.begin(), uniqueApps.end(), [](const AppEntry& left, const AppEntry& right) {
         return CompareStringOrdinal(
             left.name.c_str(), -1, right.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;

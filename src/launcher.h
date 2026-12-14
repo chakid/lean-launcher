@@ -19,6 +19,8 @@ public:
         if (!CreateFormat(19.0f, DWRITE_FONT_WEIGHT_NORMAL, searchFormat_) ||
             !CreateFormat(14.0f, DWRITE_FONT_WEIGHT_MEDIUM, resultFormat_) ||
             !CreateFormat(12.0f, DWRITE_FONT_WEIGHT_NORMAL, hintFormat_) ||
+            !CreateFormat(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, menuFormat_) ||
+            !CreateFormat(15.0f, DWRITE_FONT_WEIGHT_NORMAL, actionIconFormat_, L"Segoe MDL2 Assets") ||
             !CreateFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, chineseSettingsTitleFormat_) ||
             !CreateFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, chineseSettingsHintFormat_) ||
             !CreateFormat(22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, calcResultFormat_) ||
@@ -525,6 +527,7 @@ private:
             adminActionHovered_ = false;
             return 0;
         case WM_MOUSEWHEEL: {
+            if (appearanceRow_ >= 0) { FinishAppearance(-1); return 0; }
             POINT wheelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};  // screen coordinates
             ScreenToClient(hwnd_, &wheelPoint);
             if (page_ == Page::Launcher && !actionsOpen_ && PointInPreview(ToDip(wheelPoint.x), ToDip(wheelPoint.y))) {
@@ -2153,6 +2156,7 @@ private:
     }
 
     void Hide() {
+        appearanceRow_ = -1;
         if (composing_) {
             if (HIMC context = ImmGetContext(hwnd_)) {
                 ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
@@ -4138,19 +4142,50 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    void ChangeSetting(int row) {
-        settingsStatus_.clear();
-        if (row == kRowLanguage || row == kRowTheme) {
+    int AppearanceValue() const {
+        if (appearanceRow_ == kRowLanguage)
+            return settings_.language == leanlauncher::appearance::Language::Chinese ? 0 : 1;
+        return IsLightTheme() ? 0 : 1;
+    }
+
+    D2D1_RECT_F AppearanceRect() const {
+        const float y = SettingsRowTop(appearanceRow_) + kSettingsHeaderHeight - settingsScroll_;
+        const float below = y + kSettingsRowHeight / 2 + 19;
+        const float top = below + 74 <= FooterTop() ? below : y + kSettingsRowHeight / 2 - 93;
+        return D2D1::RectF(width_ - 186, top, width_ - 32, top + 74);
+    }
+
+    int AppearanceHit(float x, float y) const {
+        const auto box = AppearanceRect();
+        if (x < box.left + 4 || x >= box.right - 4 || y < box.top + 5 || y >= box.bottom - 5) return -1;
+        return static_cast<int>((y - box.top - 5) / 32);
+    }
+
+    void FinishAppearance(int choice) {
+        const int row = appearanceRow_;
+        const int current = AppearanceValue();
+        appearanceRow_ = -1;
+        if (choice >= 0 && choice != current) {
+            using namespace leanlauncher::appearance;
             if (row == kRowLanguage) {
-                settings_.language = settings_.language == leanlauncher::appearance::Language::English
-                    ? leanlauncher::appearance::Language::Chinese : leanlauncher::appearance::Language::English;
+                settings_.language = choice == 0 ? Language::Chinese : Language::English;
             } else {
-                settings_.theme = IsLightTheme() ? leanlauncher::appearance::Theme::Dark : leanlauncher::appearance::Theme::Light;
+                settings_.theme = choice == 0 ? Theme::Light : Theme::Dark;
                 backdropApplied_ = false;
                 ReleasePreviewLayout();
                 ApplyBackdrop();
             }
             SaveSettings();
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void ChangeSetting(int row) {
+        settingsStatus_.clear();
+        if (row == kRowLanguage || row == kRowTheme) {
+            EnsureSettingsVisible(row);
+            appearanceRow_ = row;
+            appearanceHighlight_ = AppearanceValue();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -5251,6 +5286,14 @@ private:
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         if (page_ == Page::Settings) {
+            if (appearanceRow_ >= 0) {
+                if (key == VK_UP || key == VK_DOWN || key == VK_TAB) {
+                    appearanceHighlight_ = 1 - appearanceHighlight_;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                } else if (key == VK_RETURN || key == VK_SPACE) FinishAppearance(appearanceHighlight_);
+                else if (key == VK_ESCAPE) FinishAppearance(-1);
+                return 0;
+            }
             if (vaultDropdownOpen_) {
                 if (key == VK_UP) {
                     const int count = static_cast<int>(knownVaults_.size());
@@ -6118,29 +6161,62 @@ private:
                 return;
             }
         }
-        if (action == 3 && IsPinnable(app)) { TogglePinSelected(); return; }
+        if (action == 4) { TogglePinSelected(); return; }
         if (action == 0) { LaunchSelected(true); return; }
-        const bool copied = CopyText(action == 1 ? app.name : app.path);
-        status_ = copied ? (action == 1 ? L"App name copied" : L"Launch path copied")
-                         : L"Clipboard is busy. Try again.";
+        if (action == 1) {
+            if (RevealApplication(ApplicationLocation(app))) {
+                Hide();
+                return;
+            }
+            status_ = Tr(L"Could not open location");
+        } else {
+            const bool copied = CopyText(action == 2 ? app.name : app.path);
+            status_ = copied ? (action == 2 ? L"App name copied" : L"Launch path copied")
+                             : L"Clipboard is busy. Try again.";
+        }
         ResetCaret();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    // 3 actions for most rows; pinnable rows (apps, files, folders) add
-    // Pin/Unpin as a 4th (US-024).
+    static const std::wstring& ApplicationLocation(const AppEntry& app) {
+        return app.shortcutPath.empty() ? app.path : app.shortcutPath;
+    }
+
+    static bool RevealApplication(const std::wstring& path) {
+        if (path.empty()) return false;
+        const bool virtualApp = path.rfind(L"shell:AppsFolder", 0) == 0;
+        if (!virtualApp && (!fs::path(path).is_absolute() ||
+                GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)) return false;
+
+        // Select the indexed item itself. Resolving a .lnk can redirect Explorer to a shell host.
+        PIDLIST_ABSOLUTE raw = nullptr;
+        if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &raw, 0, nullptr)) || !raw) return false;
+        takeoff::UniquePidl item(raw);
+        takeoff::UniquePidl parent(ILCloneFull(item.get()));
+        if (!parent || !ILRemoveLastID(parent.get()) || ILIsEmpty(parent.get())) return false;
+        PCUITEMID_CHILD child = ILFindLastID(item.get());
+        return SUCCEEDED(SHOpenFolderAndSelectItems(parent.get(), 1, &child, 0));
+    }
+
+    static bool IsApplicationRow(const AppEntry& app) {
+        return app.category == takeoff::AppCategory::Application || app.category == takeoff::AppCategory::System;
+    }
+
     int ActionCount() const {
         if (HasResult() && apps_[results_[selected_]].category == takeoff::AppCategory::Command) return 1;
         if (HasResult() && apps_[results_[selected_]].category == takeoff::AppCategory::Pomodoro) return 1;
         if (HasResult() && apps_[results_[selected_]].category == takeoff::AppCategory::Snippet) return 1;
         if (HasResult() && apps_[results_[selected_]].category == takeoff::AppCategory::Window) return 1;
         if (HasResult() && apps_[results_[selected_]].category == takeoff::AppCategory::Url) return 2;
+        if (HasResult() && IsApplicationRow(apps_[results_[selected_]])) return 5;
         return (HasResult() && IsPinnable(apps_[results_[selected_]])) ? 4 : 3;
     }
 
+    static constexpr float kMenuHeader = 44, kMenuRow = 33;
+
     D2D1_RECT_F ActionsRect(float x, float y) const {
-        constexpr float kActionsWidth = 276.0f;
-        const float kActionsHeight = 32.0f + ActionCount() * 36.0f + 12.0f;
+        constexpr float kActionsWidth = 250.0f;
+        const float kActionsHeight = kMenuHeader + ActionCount() * kMenuRow + 6.0f;
         const float minLeft = 8.0f;
         const float maxLeft = (std::max)(minLeft, width_ - kActionsWidth - 8.0f);
         const float minTop = 8.0f;
@@ -6151,7 +6227,7 @@ private:
     }
 
     D2D1_RECT_F ActionsRect() const {
-        return ActionsRect(actionsPositioned_ ? actionsX_ : width_ - 288.0f,
+        return ActionsRect(actionsPositioned_ ? actionsX_ : width_ - 262.0f,
             actionsPositioned_ ? actionsY_ : FooterTop() - 160.0f);
     }
 
@@ -6190,6 +6266,10 @@ private:
             return;
         }
         if (page_ == Page::Settings) {
+            if (appearanceRow_ >= 0) {
+                FinishAppearance(AppearanceHit(x, y));
+                return;
+            }
             // Close-on-click-away for the vault dropdown, checked before any
             // other Settings click handling so every zone (header gaps,
             // footer, scrollbar strip, rows) is covered by one path instead
@@ -6309,8 +6389,8 @@ private:
         }
         if (actionsOpen_) {
             const auto rect = ActionsRect();
-            if (x >= rect.left && x <= rect.right && y >= rect.top + 32 && y < rect.bottom - 6) {
-                RunAction(std::clamp(static_cast<int>((y - rect.top - 32) / 36), 0, ActionCount() - 1));
+            if (x >= rect.left && x <= rect.right && y >= rect.top + kMenuHeader && y < rect.bottom - 6) {
+                RunAction(std::clamp(static_cast<int>((y - rect.top - kMenuHeader) / kMenuRow), 0, ActionCount() - 1));
             } else if (PointInAdminAction(x, y)) {
                 actionsOpen_ = false;
                 actionsPositioned_ = false;
@@ -6405,6 +6485,14 @@ private:
     }
 
     void HandleMouseMove(float x, float y) {
+        if (appearanceRow_ >= 0) {
+            const int item = AppearanceHit(x, y);
+            if (item >= 0 && item != appearanceHighlight_) {
+                appearanceHighlight_ = item;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return;
+        }
         if (!trackingMouse_) {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&track);
@@ -6506,8 +6594,8 @@ private:
         }
         if (actionsOpen_) {
             const auto rect = ActionsRect();
-            if (x >= rect.left && x <= rect.right && y >= rect.top + 32 && y < rect.bottom - 6) {
-                actionSelected_ = std::clamp(static_cast<int>((y - rect.top - 32) / 36), 0, ActionCount() - 1);
+            if (x >= rect.left && x <= rect.right && y >= rect.top + kMenuHeader && y < rect.bottom - 6) {
+                actionSelected_ = std::clamp(static_cast<int>((y - rect.top - kMenuHeader) / kMenuRow), 0, ActionCount() - 1);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
         } else if (const int result = ResultAtPoint(x, y); result >= 0 && result != selected_) {
@@ -7575,18 +7663,39 @@ private:
         }
     }
 
+    void DrawPopupSurface(D2D1_RECT_F rect) {
+        if (!highContrast_) {
+            for (int n = 8; n > 0; --n) {
+                const float d = static_cast<float>(n);
+                Fill(D2D1::RectF(rect.left - d, rect.top + 3 - d, rect.right + d, rect.bottom + 3 + d),
+                    D2D1::ColorF(0x081326, IsLightTheme() ? 0.035f : 0.065f), 7 + d);
+            }
+        }
+        Fill(rect, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x252932, 0xFFFFFF), 7);
+        brush_->SetColor(highContrast_ ? Foreground() : Surface(0x596372, 0xABB7C8));
+        target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 7, 7), brush_.Get());
+    }
+
+    D2D1_COLOR_F DrawMenuSelection(D2D1_RECT_F row, bool selected) {
+        if (!selected) return Foreground();
+        Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : Surface(0x345DB0, 0x244F99), 5);
+        return highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : D2D1::ColorF(0xFFFFFF);
+    }
+
     void DrawActions() {
         if (!actionsOpen_ || !HasResult()) return;
         const auto rect = ActionsRect();
-        Fill(D2D1::RectF(rect.left - 4, rect.top - 2, rect.right + 4, rect.bottom + 5),
-            D2D1::ColorF(0, 0, 0, 0.25f), 10);
-        Fill(rect, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x303033, 0xFFFFFF), 8);
-        brush_->SetColor(highContrast_ ? Foreground() : ThemeInk(0.16f));
-        target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 8, 8), brush_.Get());
+        DrawPopupSurface(rect);
         const AppEntry& app = apps_[results_[selected_]];
-        Text(app.name,
-            D2D1::RectF(rect.left + 12, rect.top + 2, rect.right - 12, rect.top + 30),
-            hintFormat_.Get(), Muted());
+        float titleLeft = rect.left + 14;
+        const auto icon = iconCache_.find(app.iconPath.empty() ? app.path : app.iconPath);
+        if (icon != iconCache_.end() && icon->second.bitmap) {
+            target_->DrawBitmap(icon->second.bitmap.Get(),
+                D2D1::RectF(titleLeft, rect.top + 10, titleLeft + 20, rect.top + 30));
+            titleLeft += 29;
+        }
+        Text(app.name, D2D1::RectF(titleLeft, rect.top, rect.right - 12, rect.top + 40),
+            resultFormat_.Get(), Foreground());
         const bool isCalc = (app.category == takeoff::AppCategory::Calculator);
         const bool isTaskAdd = (app.category == takeoff::AppCategory::TaskAdd);
         const bool isNoteAdd = (app.category == takeoff::AppCategory::NoteAdd);
@@ -7596,7 +7705,13 @@ private:
         const bool isFileOrFolder = (app.category == takeoff::AppCategory::File ||
                                      app.category == takeoff::AppCategory::Folder);
         const wchar_t* pinLabel = PinRank(results_[selected_]) >= 0 ? L"Unpin" : L"Pin";
-        const wchar_t* appLabels[] = {L"Open as Administrator", L"Copy app name", L"Copy launch path", pinLabel};
+        const wchar_t* location = ApplicationLocation(app).rfind(L"shell:AppsFolder", 0) == 0
+            ? L"Show in Applications" : L"Open file location";
+        const wchar_t* appLabels[] = {L"Open as Administrator", location, L"Copy app name", L"Copy launch path", pinLabel};
+        const wchar_t* icons[] = {L"\uEA18", L"\uE838", L"\uE8C8", L"\uE71B",
+            PinRank(results_[selected_]) >= 0 ? L"\uE77A" : L"\uE718"};
+        const bool application = IsApplicationRow(app);
+        Fill(D2D1::RectF(rect.left + 12, rect.top + 39, rect.right - 12, rect.top + 40), ThemeInk(0.10f), 0);
         const wchar_t* fileLabels[] = {L"Open", L"Open containing folder", L"Copy file path", pinLabel};
         const wchar_t* calcLabels[] = {L"Copy result", L"Copy calculation", L"Open Windows Calculator"};
         const wchar_t* taskLabels[] = {L"Add task", L"Copy task text", L"Open today's note"};
@@ -7622,14 +7737,20 @@ private:
             : (isFileOrFolder ? fileLabels : appLabels))))));
         const int actionCount = ActionCount();
         for (int i = 0; i < actionCount; ++i) {
-            const float top = rect.top + 32 + i * 36;
-            const auto row = D2D1::RectF(rect.left + 6, top, rect.right - 6, top + 34);
-            if (i == actionSelected_) {
-                Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : ThemeInk(0.09f), 5);
+            const float top = rect.top + kMenuHeader + i * kMenuRow;
+            const auto row = D2D1::RectF(rect.left + 6, top + 1, rect.right - 6, top + kMenuRow - 1);
+            if (application && (i == 2 || i == 4))
+                Line(row.left + 8, top, row.right - 8, top, ThemeInk(0.12f), 1);
+            const auto ink = DrawMenuSelection(row, i == actionSelected_);
+            if (application) {
+                Text(icons[i], D2D1::RectF(row.left + 8, row.top, row.left + 28, row.bottom),
+                    actionIconFormat_.Get(), ink, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-            Text(Tr(labels[i]), D2D1::RectF(row.left + 8, row.top, row.right - 38, row.bottom),
-                hintFormat_.Get(), highContrast_ && i == actionSelected_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground());
-            if (i == actionSelected_) Key(L"\u21B5", row.right - 30, top + 6, 23);
+            Text(Tr(labels[i]), D2D1::RectF(row.left + (application ? 36 : 9), row.top, row.right - 28, row.bottom),
+                menuFormat_.Get(), ink);
+            if (i == actionSelected_)
+                Text(L"\u21B5", D2D1::RectF(row.right - 26, row.top, row.right - 6, row.bottom),
+                    resultFormat_.Get(), ink, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
 
@@ -7722,16 +7843,41 @@ private:
             DrawSettingsEditField(top);
         } else if (plainValue || editable) {
             const bool selector = index == kRowLanguage || index == kRowTheme;
-            Text(editable ? std::wstring_view(value) : Tr(value), D2D1::RectF(width_ - 260, top, width_ - (selector ? 64.0f : 40.0f), top + kSettingsRowHeight),
+            if (selector) {
+                const float cy = top + kSettingsRowHeight / 2;
+                const auto field = D2D1::RectF(width_ - 186, cy - 15, width_ - 32, cy + 15);
+                Fill(field, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x282C34, 0xFFFFFF), 5);
+                brush_->SetColor(highContrast_ ? Foreground() : appearanceRow_ == index ?
+                    Surface(0x91BFFF, 0x245BB5) : ThemeInk(0.18f));
+                target_->DrawRoundedRectangle(D2D1::RoundedRect(field, 5, 5), brush_.Get());
+                Text(Tr(value), D2D1::RectF(field.left + 12, field.top, field.right - 32, field.bottom),
+                    hintFormat_.Get(), Foreground());
+                Text(appearanceRow_ == index ? L"\uE70E" : L"\uE70D",
+                    D2D1::RectF(field.right - 30, field.top, field.right, field.bottom),
+                    actionIconFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_CENTER);
+                return;
+            }
+            Text(editable ? std::wstring_view(value) : Tr(value), D2D1::RectF(width_ - 260, top, width_ - 40, top + kSettingsRowHeight),
                 SettingsHintFormat(), secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else {
             const float badgesW = KeyBadgesWidth(value);
             DrawKeyBadges(value, width_ - 40 - badgesW, top + kSettingsRowHeight / 2);
         }
-        if (index == kRowLanguage || index == kRowTheme) {
-            const float cy = top + kSettingsRowHeight / 2;
-            Line(width_ - 48, cy - 2, width_ - 44, cy + 2, Muted(), 1.0f);
-            Line(width_ - 44, cy + 2, width_ - 40, cy - 2, Muted(), 1.0f);
+    }
+
+    void DrawAppearanceDropdown() {
+        if (appearanceRow_ < 0) return;
+        const auto box = AppearanceRect();
+        DrawPopupSurface(box);
+        for (int i = 0; i < 2; ++i) {
+            const float top = box.top + 5 + 32 * i;
+            const auto row = D2D1::RectF(box.left + 4, top, box.right - 4, top + 32);
+            const auto ink = DrawMenuSelection(row, i == appearanceHighlight_);
+            const std::wstring_view label = appearanceRow_ == kRowLanguage
+                ? std::wstring_view(i == 0 ? L"简体中文" : L"English") : Tr(i == 0 ? L"Light" : L"Dark");
+            Text(label, D2D1::RectF(row.left + 9, top, row.right - 30, row.bottom), menuFormat_.Get(), ink);
+            if (i == AppearanceValue())
+                Text(L"\uE73E", D2D1::RectF(row.right - 25, top, row.right, row.bottom), actionIconFormat_.Get(), ink);
         }
     }
 
@@ -8102,10 +8248,10 @@ private:
 
         if (settingsCategory_ == SettingsCategory::General) {
             DrawSettingsRow(kRowLanguage, rowY(kRowLanguage), L"Interface language",
-                L"Click or press Enter to switch between English and Chinese",
+                L"Click or press Enter to choose a language",
                 settings_.language == leanlauncher::appearance::Language::Chinese ? L"简体中文" : L"English", false, false, true);
             DrawSettingsRow(kRowTheme, rowY(kRowTheme), L"Theme",
-                L"Click or press Enter to switch between light and dark",
+                L"Click or press Enter to choose a theme",
                 Tr(IsLightTheme() ? L"Light" : L"Dark"), false, false, true);
             DrawSettingsRow(0, rowY(0), L"Open Lean Launcher",
                 L"Global shortcut that opens or closes the launcher",
@@ -8391,6 +8537,7 @@ private:
         DrawVaultDropdown();
         DrawWebSearchDropdown();
         DrawQuickOpenDropdown();
+        DrawAppearanceDropdown();
     }
 
     void Paint() {
@@ -8436,7 +8583,7 @@ private:
     ComPtr<IDWriteFactory> writeFactory_;
     ComPtr<ID2D1HwndRenderTarget> target_;
     ComPtr<ID2D1SolidColorBrush> brush_;
-    ComPtr<IDWriteTextFormat> searchFormat_, resultFormat_, hintFormat_, calcResultFormat_;
+    ComPtr<IDWriteTextFormat> searchFormat_, resultFormat_, hintFormat_, menuFormat_, actionIconFormat_, calcResultFormat_;
     ComPtr<IDWriteTextFormat> chineseSettingsTitleFormat_, chineseSettingsHintFormat_;
     ComPtr<IDWriteTextFormat> previewMonoFormat_;  // US-045: Text files in the preview panel
     std::unordered_map<std::wstring, IconEntry> iconCache_;
@@ -8528,6 +8675,8 @@ private:
     // Index into [0, kWebSearchPresetCount] while the dropdown is open -
     // kWebSearchPresetCount itself is the trailing "Custom" entry.
     int webSearchDropdownHighlight_ = -1;
+    int appearanceRow_ = -1;
+    int appearanceHighlight_ = 0;
     bool quickOpenDropdownOpen_ = false;
     int quickOpenDropdownHighlight_ = -1;  // index into QuickOpenTargetLabel while open
     int obsidianExpandedSection_ = -1;  // kSection* of the expanded action block, or -1
