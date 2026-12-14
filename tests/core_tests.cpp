@@ -112,6 +112,7 @@ int main() {
     Check(MatchScore(Normalize(L"Café München"), Normalize(L"cafe munchen")) > 0, "multi-word accent-insensitive match");
     // The file-index cache stores normalized names; old caches hold unfolded ones.
     Check(takeoff::kCacheFormatVersion >= 3, "cache format bumped so pre-folding caches are rebuilt");
+    Check(takeoff::kCacheFormatVersion >= 4, "cache format bumped so caches without the end marker are rebuilt");
     Check(MatchScore(L"code", L"code") > MatchScore(L"code editor", L"code"), "exact first");
     Check(MatchScore(L"code editor", L"code") > MatchScore(L"visual code", L"code"), "prefix first");
     Check(MatchScore(L"visual studio code", L"vsc") > 0, "fuzzy match");
@@ -1816,6 +1817,25 @@ int main() {
         const std::wstring corruptCachePath = (testCacheDir / L"cache_corrupt_test.bin").wstring();
         const std::wstring garbledCachePath = (testCacheDir / L"cache_garbled_len_test.bin").wstring();
         Check(FileIndex::Instance().SaveIndexCache(cachePath), "SaveIndexCache writes successfully");
+        // The exclusions field of the saved cache. Every hand-built cache below
+        // writes it right after the version, so the file gets past the early
+        // exclusions check in LoadIndexCache and reaches the code its test is about.
+        fs::file_time_type::rep exclusionsRep = 0;
+        {
+            std::ifstream saved(std::filesystem::path(cachePath), std::ios::binary);
+            saved.seekg(8);  // after the magic and the format version
+            saved.read(reinterpret_cast<char*>(&exclusionsRep), sizeof(exclusionsRep));
+            Check(static_cast<bool>(saved), "the saved cache yields its exclusions field for the hand-built cache tests");
+        }
+        // v4 trailer for the hand-built caches: end marker, then the size of everything
+        // before it. Without a valid trailer LoadIndexCache would reject these files
+        // before reaching the check each one is about.
+        auto writeTrailer = [](std::ofstream& f) {
+            const uint64_t payloadSize = static_cast<uint64_t>(f.tellp());
+            const uint32_t marker = takeoff::kCacheEndMarker;
+            f.write(reinterpret_cast<const char*>(&marker), sizeof(marker));
+            f.write(reinterpret_cast<const char*>(&payloadSize), sizeof(payloadSize));
+        };
 
         FileIndex::Instance().Stop(); // stops the background thread; LoadIndexCache below unconditionally
                                        // overwrites pool_/snapshot_ regardless of what they held before
@@ -1840,7 +1860,9 @@ int main() {
             uint32_t hugeDirCount = 0xFFFFFFFFu;
             garbled.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
             garbled.write(reinterpret_cast<const char*>(&version), sizeof(version));
+            garbled.write(reinterpret_cast<const char*>(&exclusionsRep), sizeof(exclusionsRep));
             garbled.write(reinterpret_cast<const char*>(&hugeDirCount), sizeof(hugeDirCount));
+            writeTrailer(garbled);
             garbled.close();
         }
         Check(!FileIndex::Instance().LoadIndexCache(garbledCachePath),
@@ -1856,6 +1878,7 @@ int main() {
             auto put32 = [&oob](uint32_t v) { oob.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
             put32(takeoff::kCacheMagic);
             put32(takeoff::kCacheFormatVersion);
+            oob.write(reinterpret_cast<const char*>(&exclusionsRep), sizeof(exclusionsRep));
             put32(1); // dirCount: one directory, so index 0 is the only valid parentDirIndex
             const std::wstring dir = L"D:\\Cache\\Test";
             put32(static_cast<uint32_t>(dir.size()));
@@ -1874,10 +1897,187 @@ int main() {
             put32(9999); // parentDirIndex: out of bounds
             const bool isDir = false;
             oob.write(reinterpret_cast<const char*>(&isDir), sizeof(isDir));
+            writeTrailer(oob);
             oob.close();
         }
         Check(!FileIndex::Instance().LoadIndexCache(oobCachePath),
               "LoadIndexCache rejects an out-of-range parentDirIndex instead of leaving a crash in Search()");
+
+        // Issue #12: Intern() merges directories that share a normalized path, so
+        // a directory table with such duplicates leaves the pool shorter than
+        // dirCount, and loading it wrote past the end of the pool on startup. It
+        // must be rejected (and the index already loaded left alone). The header
+        // is written in full, exclusions field included, so these files get past
+        // the early checks and really reach the directory table.
+        {
+            // Entries from `duplicateFrom` on share the normalized path of entry 0.
+            auto writeDirTable = [&](const std::wstring& path, uint32_t dirCount, uint32_t duplicateFrom) {
+                std::ofstream out(std::filesystem::path(path), std::ios::binary);
+                auto put32 = [&out](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+                auto putString = [&](const std::wstring& str) {
+                    put32(static_cast<uint32_t>(str.size()));
+                    out.write(reinterpret_cast<const char*>(str.data()), str.size() * sizeof(wchar_t));
+                };
+                put32(takeoff::kCacheMagic);
+                put32(takeoff::kCacheFormatVersion);
+                out.write(reinterpret_cast<const char*>(&exclusionsRep), sizeof(exclusionsRep));
+                put32(dirCount);
+                for (uint32_t i = 0; i < dirCount; ++i) {
+                    putString(L"D:/Dup/dir" + std::to_wstring(i));
+                    putString(L"d dup dir" + std::to_wstring(i >= duplicateFrom ? 0u : i));
+                    const fs::file_time_type::rep mtimeRep = 0;
+                    out.write(reinterpret_cast<const char*>(&mtimeRep), sizeof(mtimeRep));
+                }
+                put32(0);  // chunkCount
+                writeTrailer(out);
+            };
+            const std::wstring dupAllPath = (testCacheDir / L"cache_dup_all_test.bin").wstring();
+            const std::wstring dupOnePath = (testCacheDir / L"cache_dup_one_test.bin").wstring();
+            const std::wstring uniquePath = (testCacheDir / L"cache_dup_control_test.bin").wstring();
+            writeDirTable(dupAllPath, 300, 1);     // 299 entries repeat entry 0's path
+            writeDirTable(dupOnePath, 100, 99);    // exactly one repeat among 100
+            writeDirTable(uniquePath, 300, 0xFFFFFFFFu);  // the same file shape with no duplicates
+
+            Check(!FileIndex::Instance().LoadIndexCache(dupAllPath),
+                  "LoadIndexCache rejects a directory table whose entries share one normalized path");
+            Check(!FileIndex::Instance().LoadIndexCache(dupOnePath),
+                  "LoadIndexCache rejects a directory table with a single duplicated normalized path");
+            // A zero-filled directory table, which a crash or a kill in the middle of
+            // the non-atomic cache save can leave behind: the header is valid, and
+            // every entry then parses as an empty path with an empty normalized path,
+            // so all 300 collide on one pool entry.
+            const std::wstring zeroTablePath = (testCacheDir / L"cache_zero_table_test.bin").wstring();
+            {
+                std::ofstream zero(std::filesystem::path(zeroTablePath), std::ios::binary);
+                auto put32 = [&zero](uint32_t v) { zero.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+                put32(takeoff::kCacheMagic);
+                put32(takeoff::kCacheFormatVersion);
+                zero.write(reinterpret_cast<const char*>(&exclusionsRep), sizeof(exclusionsRep));
+                put32(300);  // dirCount
+                // 300 entries of (path length, norm length, mtime), then chunkCount, all zero
+                const std::string zeros(300 * (4 + 4 + sizeof(fs::file_time_type::rep)) + 4, '\0');
+                zero.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+                writeTrailer(zero);
+            }
+            Check(!FileIndex::Instance().LoadIndexCache(zeroTablePath),
+                  "LoadIndexCache rejects a zero-filled directory table (every empty path collides)");
+            auto afterRejected = FileIndex::Instance().Search(L"a.txt");
+            Check(!afterRejected.empty() && afterRejected[0].path == L"D:\\Cache\\Test\\a.txt",
+                  "a rejected duplicate-path cache leaves the already loaded index untouched");
+            Check(FileIndex::Instance().LoadIndexCache(uniquePath) &&
+                      FileIndex::Instance().TestOnlyPool().Size() == 300,
+                  "the same hand-built cache without duplicates loads (the rejections are about the duplicates)");
+            Check(FileIndex::Instance().LoadIndexCache(cachePath),
+                  "the real cache loads again after the duplicate-path cases");
+
+            DeleteFileW(dupAllPath.c_str());
+            DeleteFileW(dupOnePath.c_str());
+            DeleteFileW(uniquePath.c_str());
+            DeleteFileW(zeroTablePath.c_str());
+        }
+
+        // Atomic save (2.6.2). SaveIndexCache writes <path>.tmp and swaps it in with
+        // MoveFileExW, so the real cache is always a complete file or the previous
+        // one. The file ends with an end marker plus the size of everything before
+        // it, so a truncated or zero-filled file is rejected instead of trusted.
+        {
+            const std::wstring atomicPath = (testCacheDir / L"cache_atomic_test.bin").wstring();
+            const std::wstring atomicTmp = atomicPath + takeoff::kCacheTempSuffix;
+            const std::wstring mutatedPath = (testCacheDir / L"cache_atomic_mutated_test.bin").wstring();
+            auto exists = [](const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+            auto readAll = [](const std::wstring& p) {
+                std::ifstream f(std::filesystem::path(p), std::ios::binary);
+                return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            };
+            auto writeAll = [](const std::wstring& p, const std::string& d) {
+                std::ofstream f(std::filesystem::path(p), std::ios::binary | std::ios::trunc);
+                f.write(d.data(), static_cast<std::streamsize>(d.size()));
+            };
+            DeleteFileW(atomicPath.c_str());
+            DeleteFileW(atomicTmp.c_str());
+
+            // A save over an existing (here: junk) file replaces it and leaves no temp file.
+            writeAll(atomicPath, "an older cache that is not a cache");
+            Check(FileIndex::Instance().SaveIndexCache(atomicPath), "an atomic save replaces an existing file");
+            Check(!exists(atomicTmp), "a finished save leaves no .tmp file behind");
+            Check(FileIndex::Instance().LoadIndexCache(atomicPath), "the replaced cache loads");
+
+            // The trailer: end marker, then the size of everything before it.
+            const std::string good = readAll(atomicPath);
+            constexpr size_t kTrailerSize = sizeof(uint32_t) + sizeof(uint64_t);
+            Check(good.size() > kTrailerSize, "the saved cache is longer than its trailer");
+            uint32_t endMarker = 0;
+            uint64_t payloadSize = 0;
+            std::memcpy(&endMarker, good.data() + good.size() - kTrailerSize, sizeof(endMarker));
+            std::memcpy(&payloadSize, good.data() + good.size() - sizeof(payloadSize), sizeof(payloadSize));
+            Check(endMarker == takeoff::kCacheEndMarker, "the saved cache ends with the end marker");
+            Check(payloadSize == good.size() - kTrailerSize,
+                  "the end marker's size field is the size of everything before it");
+
+            // Anything that is not exactly header + body + a matching trailer is rejected.
+            auto rejects = [&](const std::string& data, const char* label) {
+                writeAll(mutatedPath, data);
+                Check(!FileIndex::Instance().LoadIndexCache(mutatedPath), label);
+            };
+            rejects(good.substr(0, good.size() - kTrailerSize), "LoadIndexCache rejects a cache whose trailer is missing");
+            rejects(good.substr(0, good.size() - 1), "LoadIndexCache rejects a cache cut one byte short");
+            rejects(good.substr(0, good.size() / 2), "LoadIndexCache rejects a cache cut in half");
+            {
+                std::string zeroed = good;
+                std::fill(zeroed.end() - static_cast<std::ptrdiff_t>(kTrailerSize), zeroed.end(), '\0');
+                rejects(zeroed, "LoadIndexCache rejects a cache whose trailer is zero-filled");
+            }
+            {
+                std::string badSize = good;
+                badSize[badSize.size() - sizeof(uint64_t)] ^= 1;
+                rejects(badSize, "LoadIndexCache rejects a cache whose size field is wrong");
+            }
+            {
+                std::string badMarker = good;
+                badMarker[badMarker.size() - kTrailerSize] ^= 1;
+                rejects(badMarker, "LoadIndexCache rejects a cache whose end marker is wrong");
+            }
+            rejects(good + "x", "LoadIndexCache rejects a cache with bytes after the trailer");
+            {
+                // The trailer agrees with the file's length, but the body ends before the
+                // trailer starts: only "the body ends exactly at the trailer" catches this.
+                std::string padded = good.substr(0, good.size() - kTrailerSize) + "JUNK";
+                const uint64_t paddedSize = padded.size();
+                padded.append(reinterpret_cast<const char*>(&endMarker), sizeof(endMarker));
+                padded.append(reinterpret_cast<const char*>(&paddedSize), sizeof(paddedSize));
+                rejects(padded, "LoadIndexCache rejects a cache with bytes between the body and the trailer");
+            }
+            Check(FileIndex::Instance().LoadIndexCache(atomicPath), "the intact cache still loads after the rejections");
+
+            // A save that cannot write its temp file keeps the old cache (a folder sits
+            // where the temp file would go).
+            Check(CreateDirectoryW(atomicTmp.c_str(), nullptr) != 0, "the test can put a folder in the temp file's place");
+            Check(!FileIndex::Instance().SaveIndexCache(atomicPath), "a save that cannot write its temp file reports failure");
+            Check(readAll(atomicPath) == good, "a save that cannot write its temp file keeps the previous cache");
+            RemoveDirectoryW(atomicTmp.c_str());
+
+            // A save that cannot replace the cache (held open without sharing) keeps the
+            // old cache and removes its temp file.
+            HANDLE held = CreateFileW(atomicPath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(held != INVALID_HANDLE_VALUE, "the test can hold the cache file open without sharing");
+            const bool savedWhileHeld = FileIndex::Instance().SaveIndexCache(atomicPath);
+            CloseHandle(held);
+            Check(!savedWhileHeld, "a save that cannot replace the cache reports failure");
+            Check(!exists(atomicTmp), "a failed replace removes its temp file");
+            Check(readAll(atomicPath) == good, "a failed replace leaves the previous cache untouched");
+
+            // A temp file left by a killed launcher is removed at startup.
+            writeAll(atomicTmp, "half written by a killed launcher");
+            FileIndex::RemoveStaleCacheTemp(atomicPath);
+            Check(!exists(atomicTmp), "a stale .tmp file is removed at startup");
+            Check(exists(atomicPath), "removing a stale .tmp file leaves the real cache alone");
+            FileIndex::RemoveStaleCacheTemp(atomicPath);  // nothing there: must be harmless
+            Check(exists(atomicPath), "removing a .tmp file that does not exist is harmless");
+
+            DeleteFileW(atomicPath.c_str());
+            DeleteFileW(mutatedPath.c_str());
+        }
 
         DeleteFileW(cachePath.c_str());
         DeleteFileW(corruptCachePath.c_str());
@@ -3304,6 +3504,22 @@ int main() {
 
     {
         Check(BuildTaskLine(L"buy milk") == L"- [ ] buy milk\n", "BuildTaskLine basic construction");
+        // Discussion #8: an optional text between the checkbox and the task.
+        Check(BuildTaskLine(L"some task", L"#todo") == L"- [ ] #todo some task\n",
+              "BuildTaskLine puts the task text prefix after the checkbox");
+        Check(BuildTaskLine(L"some task", L"") == BuildTaskLine(L"some task"),
+              "an empty task text prefix leaves the line as before");
+        Check(BuildTaskLine(L"line1\r\nline2", L"#todo") == L"- [ ] #todo line1\n  line2\n",
+              "the task text prefix is only added to the first line of a multi-line task");
+        {
+            std::wstring cleaned = L"keep";
+            Check(NormalizeTaskTextPrefix(L"  #todo  ", cleaned) && cleaned == L"#todo",
+                  "NormalizeTaskTextPrefix trims surrounding spaces");
+            Check(NormalizeTaskTextPrefix(L"\t ", cleaned) && cleaned.empty(),
+                  "NormalizeTaskTextPrefix turns blanks into nothing");
+            Check(!NormalizeTaskTextPrefix(L"a\rb", cleaned), "NormalizeTaskTextPrefix rejects a carriage return");
+            Check(!NormalizeTaskTextPrefix(L"a\tb", cleaned), "NormalizeTaskTextPrefix rejects an inner tab");
+        }
         Check(BuildTaskLine(L"line1\r\nline2") == L"- [ ] line1\n  line2\n",
             "BuildTaskLine indents a pasted second line under the bullet so it stays one task");
         Check(BuildTaskLine(L"") == L"- [ ] \n", "BuildTaskLine tolerates empty text");
@@ -4562,6 +4778,31 @@ int main() {
               "the shared check rejects a target note outside the vault");
         Check(check(&takeoff::Settings::logHeading, L"anything").value == L"anything", "plain text passes unchanged");
 
+        // Discussion #8: text written between the checkbox and the task.
+        takeoff::Settings taskTextDefaults;
+        Check(taskTextDefaults.taskTextPrefix.empty(), "the task text prefix is empty by default");
+        Check(check(&takeoff::Settings::taskTextPrefix, L"  #todo \t").value == L"#todo",
+              "the shared check trims the task text prefix");
+        Check(check(&takeoff::Settings::taskTextPrefix, L"#todo").error == nullptr,
+              "a tag is a valid task text prefix");
+        Check(check(&takeoff::Settings::taskTextPrefix, L"").error == nullptr &&
+              check(&takeoff::Settings::taskTextPrefix, L"   ").value.empty(),
+              "an empty or blank task text prefix is valid and clears it");
+        Check(check(&takeoff::Settings::taskTextPrefix, L"#a\n#b").error != nullptr,
+              "the shared check rejects a task text prefix with a line break");
+        Check(check(&takeoff::Settings::taskTextPrefix, std::wstring(65, L'x').c_str()).error != nullptr,
+              "the shared check rejects a task text prefix over 64 characters");
+        Check(check(&takeoff::Settings::taskTextPrefix, std::wstring(64, L'x').c_str()).error == nullptr,
+              "a task text prefix of exactly 64 characters is accepted");
+        takeoff::Settings withTaskText = defaults;
+        withTaskText.taskTextPrefix = L"#todo ✅";
+        const io::ImportResult taskTextBack = io::ParseImport(io::ExportJson(withTaskText, {}, {}, L"2.6.0"), defaults);
+        Check(taskTextBack.ok && taskTextBack.settings.taskTextPrefix == L"#todo ✅",
+              "the task text prefix is exported and imported");
+        Check(io::ParseImport(R"({"format":"lean-launcher-settings","schemaVersion":1,"settings":{"TaskTextPrefix":"a\nb"}})", defaults)
+                  .settings.taskTextPrefix.empty(),
+              "an imported task text prefix with a line break is skipped");
+
         // Whole-file rejections.
         Check(!io::ParseImport("not json", defaults).ok, "garbage is rejected");
         Check(!io::ParseImport(R"({"format":"something-else","schemaVersion":1,"settings":{}})", defaults).ok,
@@ -5666,6 +5907,15 @@ int main() {
         Check(sl::TabIndexForDigitKey('0', 6) == -1, "Ctrl+0 picks no Settings tab");
         Check(sl::TabIndexForDigitKey('A', 6) == -1, "a letter picks no Settings tab");
         Check(sl::TabIndexForDigitKey('1', 0) == -1, "no tabs means no tab is picked");
+
+        // Discussion #13: Ctrl+Tab / Ctrl+Shift+Tab cycle the tabs and wrap.
+        Check(sl::CycleTabIndex(0, 6, false) == 1, "Ctrl+Tab moves to the next Settings tab");
+        Check(sl::CycleTabIndex(5, 6, false) == 0, "Ctrl+Tab wraps from the last tab to the first");
+        Check(sl::CycleTabIndex(2, 6, true) == 1, "Ctrl+Shift+Tab moves to the previous Settings tab");
+        Check(sl::CycleTabIndex(0, 6, true) == 5, "Ctrl+Shift+Tab wraps from the first tab to the last");
+        Check(sl::CycleTabIndex(-1, 6, false) == 0, "an unknown current tab cycles forward to the first");
+        Check(sl::CycleTabIndex(9, 6, true) == 5, "an out-of-range current tab cycles back to the last");
+        Check(sl::CycleTabIndex(0, 0, false) == -1, "no tabs means nothing to cycle");
     }
 
     std::cout << "All search, calculator, text editing, hotkey, and settings scroll checks passed in " << elapsed << "ms.\n";

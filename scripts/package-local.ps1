@@ -1,4 +1,4 @@
-param([string]$Version = '2.4.0-local', [string]$ExecutablePath = 'out/LeanLauncher.exe')
+param([string]$Version = '2.6.2-local', [string]$ExecutablePath = 'out/LeanLauncher.exe')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 if (-not (Test-Path -LiteralPath $ExecutablePath)) { throw "Build $ExecutablePath first" }

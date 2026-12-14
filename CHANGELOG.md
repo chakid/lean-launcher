@@ -10,6 +10,26 @@ Lean Launcher is an independent fork of [Takeoff](https://github.com/akiraeng/ta
 release history below; the inherited pre-fork Takeoff version history is kept
 further down for reference.
 
+## [2.6.2] - 2026-11-21
+
+### Fixed
+- **The file-search cache is saved safely** - Lean Launcher now writes the saved file index (`%LOCALAPPDATA%\LeanLauncher\file_index.cache`) to a temporary file first and swaps it in only when it is complete, so a crash, a forced shutdown or a power loss in the middle of a save can no longer leave a half-written cache behind. The cache file also ends with an end marker and its own size, and a file that is cut short, zero-filled or otherwise incomplete is ignored and the index is built again from the disk. A leftover temporary file from an interrupted save is removed at the next start. This follows up on #12: v2.6.1 stopped a damaged cache from crashing the launcher, this stops the launcher from writing one in the first place. The cache format changed, so the first start after updating rebuilds the file index once.
+
+## [2.6.1] - 2026-11-19
+
+### Fixed
+- **A damaged file-search cache can no longer crash Lean Launcher at startup** - the saved file index (`%LOCALAPPDATA%\LeanLauncher\file_index.cache`) is read back when the launcher starts. If its folder list held two entries that count as the same folder, reading it wrote past the end of a list in memory, which could end in a crash right at launch. Such a cache is now treated as damaged: it is ignored and the index is built again from the disk, like any other unreadable cache. This closes the crash mechanism found in the crash reports from #12; what put a bad cache on that PC is not known yet, so the reporter has been asked to confirm.
+
+## [2.6.0] - 2026-11-19
+
+### Added
+- **Text in front of every captured task (optional)** - Settings > Obsidian > Add task > **Add task text**. Empty by default; set it to a tag such as `#todo` and `t buy milk` writes `- [ ] #todo buy milk`. It is one short line of up to 64 characters, is added to the first line of a multi-line task only, and is saved, exported and imported with your other settings. The note (`a`) and log (`l`) captures are unchanged. Suggested in Discussion #8.
+
+## [2.5.0] - 2026-11-19
+
+### Added
+- **Cycle the Settings tabs with the keyboard** - `Ctrl+Tab` moves to the next Settings tab and `Ctrl+Shift+Tab` to the previous one, wrapping around at both ends, like in a browser. They follow the same rules as `Ctrl+1` to `Ctrl+6`: nothing happens while you record a hotkey, edit a field or have a dropdown open. Suggested in Discussion #13.
+
 ## [2.4.0] - 2026-10-23
 
 ### Added
