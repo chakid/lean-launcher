@@ -309,8 +309,6 @@ int main() {
         "default quick launch hotkey");
     Check(settings.showTrayIcon,
         "notification area icon enabled by default");
-    Check(!settings.checkForUpdates,
-        "automatic update checking disabled by default (no release pipeline yet)");
 
     // Custom bindings formatting
     Check(FormatBinding({kModControl | kModShift, 'P'}) == L"Ctrl + Shift + P",
@@ -628,49 +626,6 @@ int main() {
     Check(ShouldCheckForUpdates(100000, 100000 + 100000, true), "check when more than 24 hours have passed");
     Check(!ShouldCheckForUpdates(100000, 100000 + 100000, false), "do not check when disabled");
     Check(ShouldCheckForUpdates(200000, 100000, true), "check when system clock shifted backwards");
-
-    // Live WinHTTP GitHub query verification
-    std::wstring liveTag, liveUrl, liveAssetUrl;
-    // (our own repo: the asset lookup only accepts sdkasper/lean-launcher downloads)
-    if (QueryLatestReleaseInfo(kDefaultApiHost, kDefaultApiPath, liveTag, liveUrl, liveAssetUrl)) {
-        Check(!liveTag.empty(), "live GitHub query returned a release tag");
-        Check(!liveAssetUrl.empty(), "live GitHub query returned an asset URL");
-        Check(IsAllowedUpdateUrl(liveAssetUrl), "the live asset URL is an allowed update URL");
-        std::wcout << L"[LIVE TEST] Successfully queried GitHub API! Latest release: " 
-                  << liveTag << L", asset: " << liveAssetUrl << L'\n';
-
-        // Test live download of the release asset with redirect follow
-        wchar_t tempPath[MAX_PATH]{};
-        if (GetTempPathW(MAX_PATH, tempPath) > 0) {
-            const std::wstring testDownloadPath = std::wstring(tempPath) + L"Takeoff_download_test.exe";
-            DeleteFileW(testDownloadPath.c_str());
-            const bool downloaded = DownloadUpdateFile(liveAssetUrl, testDownloadPath);
-            Check(downloaded, "download and validate release asset from live GitHub");
-            Check(ValidateExecutableFile(testDownloadPath), "downloaded file is valid executable");
-            DeleteFileW(testDownloadPath.c_str());
-            std::wcout << L"[LIVE TEST] Successfully downloaded and validated update executable from GitHub!\n";
-        }
-
-        // The small-file download follows GitHub's redirect to its asset host by
-        // hand, so every release's zip checksum (a few dozen bytes) must arrive.
-        {
-            std::wstring checksumUrl = liveAssetUrl;
-            checksumUrl.replace(checksumUrl.rfind(L"LeanLauncher.exe"), 16,
-                                L"LeanLauncher-" + liveTag + L"-windows-x64.zip.sha256");
-            std::string checksumText;
-            Check(DownloadSmallText(checksumUrl, kMaxVerificationFileBytes, checksumText) &&
-                      checksumText.size() > 64 && checksumText.size() < kMaxVerificationFileBytes,
-                  "live: a small release file downloads through GitHub's redirect");
-            std::string tooSmallLimit;
-            Check(!DownloadSmallText(checksumUrl, 16, tooSmallLimit) && tooSmallLimit.empty(),
-                  "live: a file over the size limit is refused");
-            Check(!DownloadSmallText(L"http://github.com/sdkasper/lean-launcher", 1024, tooSmallLimit),
-                  "a plain http url is refused without a request");
-        }
-    } else if (QueryLatestReleaseTag(L"api.github.com", L"/repos/microsoft/terminal/releases/latest", liveTag, liveUrl)) {
-        Check(!liveTag.empty(), "live GitHub query returned a release tag");
-        std::wcout << L"[LIVE TEST] Fallback query latest release: " << liveTag << L'\n';
-    }
 
     // v1.9.1: elevated update helper
     {
@@ -1417,6 +1372,32 @@ int main() {
     // 3. Live shell AppsFolder resolution without allocator mismatch
     {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        {
+            namespace fs = std::filesystem;
+            const auto dir = fs::temp_directory_path() /
+                (L"LeanLauncher link " + std::to_wstring(GetCurrentProcessId()));
+            Check(fs::create_directory(dir), "Create isolated shortcut fixture");
+            const auto shortcut = dir / L"应用.LNK";
+            const auto target = dir / L"test program.exe";
+            Check(std::ofstream(target).good(), "Create test target");
+            Microsoft::WRL::ComPtr<IShellLinkW> link;
+            Microsoft::WRL::ComPtr<IPersistFile> file;
+            Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                             IID_PPV_ARGS(&link))) &&
+                  SUCCEEDED(link->SetPath(target.c_str())) &&
+                  SUCCEEDED(link->SetArguments(L"--test")) &&
+                  SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(shortcut.c_str(), TRUE)),
+                  "Save a real Windows shortcut with arguments");
+            Check(fs::equivalent(ApplicationShortcutTarget(shortcut.wstring()), target),
+                  "Location resolves to the program without its launch arguments");
+            Check(ApplicationShortcutTarget(target.wstring()).empty(), "Direct executable needs no redirect");
+            fs::remove(target);
+            Check(ApplicationShortcutTarget(shortcut.wstring()).empty(), "Broken link falls back to shortcut");
+            file.Reset();
+            link.Reset();
+            fs::remove(shortcut);
+            fs::remove(dir);
+        }
         PIDLIST_ABSOLUTE testAppsFolderId = nullptr;
         if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, &testAppsFolderId)) && testAppsFolderId) {
             UniquePidl appsFolderIdHolder(testAppsFolderId);
@@ -1648,6 +1629,28 @@ int main() {
     }
 
     // -----------------------------------------------------------------------------
+    // Top-K ties, later higher scores and parent-only matches with real masks.
+    {
+        auto& index = FileIndex::Instance();
+        index.ResetForTest();
+        const auto dir = index.InternDirectoryForTest(L"C:\\archive", L"c archive");
+        std::vector<FileItem> items;
+        for (const std::wstring name : {L"a.txt", L"b.txt", L"c.txt", L"txt"}) {
+            const auto norm = Normalize(name);
+            items.push_back({name, norm, dir, false, CharMask(norm)});
+        }
+        index.SetDirectoryChunk(dir, std::move(items));
+        Check(index.Search(L"txt", 0).empty(), "Zero result limit returns no files");
+        const auto best = index.Search(L"txt", 1);
+        Check(best.size() == 1 && best.front().name == L"txt", "Later exact hit replaces a weaker hit");
+        const auto top = index.Search(L"txt", 2);
+        Check(top.size() == 2 && top[0].name == L"txt" && top[0].score > top[1].score,
+              "Ties at the cutoff preserve the highest scores in descending order");
+        Check(index.Search(L"archive", 10).size() == 4, "Name mask cannot exclude parent hits");
+        const auto split = index.Search(L"archive b", 10);
+        Check(split.size() == 1 && split.front().name == L"b.txt", "Tokens can span parent and name");
+    }
+
     // Search latency at realistic disk scale (synthetic 500K items)
     //
     // The live scoped index above is only a few thousand items - two orders of

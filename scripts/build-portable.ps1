@@ -19,7 +19,7 @@ if ($LASTEXITCODE) { throw 'Icon/version resource compilation failed' }
 if ($LASTEXITCODE) { throw 'Manifest compilation failed' }
 $common = @('-std=c++17','-O2','-DNDEBUG','-D_WIN32_WINNT=0x0A00','-DUNICODE','-D_UNICODE','-DNOMINMAX','-DWIN32_LEAN_AND_MEAN','-Isrc','-static','-Wall','-Wextra','-Wno-missing-field-initializers')
 $release = @('-Oz','-flto','-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-Wl,--icf=all')
-$libs = @('-ldwmapi','-lshell32','-lshlwapi','-luser32','-lgdi32','-lole32','-ld2d1','-ldwrite','-lwindowscodecs','-limm32','-ladvapi32','-lwinhttp','-lpowrprof','-lversion','-luuid')
+$libs = @('-ldwmapi','-lshell32','-lshlwapi','-luser32','-lgdi32','-lole32','-ld2d1','-ldwrite','-lwindowscodecs','-limm32','-ladvapi32','-lpowrprof','-lversion','-luuid')
 & $cc @common @release src/main.cpp $appResource $manifestResource -municode -mwindows -o $launcher @libs
 if ($LASTEXITCODE) { throw 'Launcher compilation failed' }
 & (Join-Path $toolchain 'bin\llvm-strip.exe') --strip-all $launcher
@@ -29,7 +29,7 @@ if (-not $SkipTests) {
     $coreTests = Join-Path $output 'LeanLauncherCoreTests.exe'
     & $cc @common @release -DLEANLAUNCHER_UI_TEST src/main.cpp $appResource $manifestResource -municode -mwindows -o $fixture @libs
     if ($LASTEXITCODE) { throw 'UI fixture compilation failed' }
-    & $cc @common tests/core_tests.cpp -o $coreTests @libs
+    & $cc @common tests/core_tests.cpp -o $coreTests @libs -lwinhttp
     if ($LASTEXITCODE) { throw 'Core test compilation failed' }
     & $coreTests
     if ($LASTEXITCODE) { throw 'Core tests failed' }

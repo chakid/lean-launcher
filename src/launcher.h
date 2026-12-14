@@ -21,7 +21,7 @@ public:
             !CreateFormat(12.0f, DWRITE_FONT_WEIGHT_NORMAL, hintFormat_) ||
             !CreateFormat(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, menuFormat_) ||
             !CreateFormat(15.0f, DWRITE_FONT_WEIGHT_NORMAL, actionIconFormat_, L"Segoe MDL2 Assets") ||
-            !CreateFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, chineseSettingsTitleFormat_) ||
+            !CreateFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, compactTitleFormat_) ||
             !CreateFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, chineseSettingsHintFormat_) ||
             !CreateFormat(22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, calcResultFormat_) ||
             !CreateFormat(12.5f, DWRITE_FONT_WEIGHT_NORMAL, previewMonoFormat_, L"Consolas")) return false;
@@ -54,7 +54,6 @@ public:
         SetTimer(hwnd_, kGraphicsReleaseTimer, kGraphicsReleaseDelayMs, nullptr);
         RegisterShortcut();
         UpdateTrayIcon();
-        takeoff::CleanupOldUpdates();
         try {
             iconThread_ = std::thread([this] { IconWorkerMain(); });
         } catch (const std::system_error&) {
@@ -88,9 +87,6 @@ public:
         ApplySnippetsState();
         SetTimer(hwnd_, kHotkeyTimer, 2000, nullptr);
         RestorePomodoro();
-        // Not forced: let the 24h throttle in CheckForUpdatesAsync decide
-        // whether a launch actually warrants a network call.
-        CheckForUpdatesAsync();
         return true;
     }
 
@@ -288,37 +284,6 @@ private:
             }
             return 0;
         }
-        case kUpdateCheckCompletedMessage: {
-            // wParam: 0 up to date, 1 newer release but download failed,
-            // 2 downloaded and verified, 3 check failed (no usable answer),
-            // 4 newer release that could not be verified (US-040).
-            std::unique_ptr<takeoff::UpdateCheckResult> result(reinterpret_cast<takeoff::UpdateCheckResult*>(lParam));
-            const takeoff::UpdateCheckState next =
-                takeoff::NextUpdateState(wParam, updateDownloaded_, updateAvailable_);
-            // A failed check that keeps an earlier update carries no tag or
-            // URL of its own - keep the earlier ones too.
-            const bool keptEarlierUpdate = wParam == 3 && next != takeoff::UpdateCheckState::Failed;
-            if (result && !keptEarlierUpdate) {
-                updateTag_ = result->tag;
-                updateReleaseUrl_ = result->htmlUrl;
-            }
-            if (wParam == 2 && result && !result->path.empty()) {
-                downloadedUpdatePath_ = result->path;
-                downloadedUpdateSha256_ = result->sha256;
-            } else if (wParam == 0 || wParam == 1 || wParam == 4) {
-                // Up to date, or the re-download failed or did not verify and the old
-                // staged file was deleted: never leave a path or hash pointing at a file
-                // that is gone.
-                downloadedUpdatePath_.clear();
-                downloadedUpdateSha256_.clear();
-            }
-            updateDownloaded_ = next == takeoff::UpdateCheckState::Ready;
-            updateAvailable_ = updateDownloaded_ || next == takeoff::UpdateCheckState::Available ||
-                next == takeoff::UpdateCheckState::Unverified;
-            updateState_ = next;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
         case kPathListingMessage: {
             // US-043: a listing that arrives after the query moved on is dropped.
             std::unique_ptr<PathListing> listing(reinterpret_cast<PathListing*>(lParam));
@@ -353,13 +318,6 @@ private:
             recycleBinBytes_ = static_cast<long long>(lParam);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
-        case kUpdateProgressMessage: {
-            std::unique_ptr<takeoff::UpdateCheckResult> result(reinterpret_cast<takeoff::UpdateCheckResult*>(lParam));
-            if (result) updateTag_ = result->tag;
-            updateState_ = takeoff::UpdateCheckState::Downloading;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
         case WM_POWERBROADCAST:
             // US-049: re-check the timer right after waking; never wake the PC for it.
             if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) CheckPomodoro(true);
@@ -617,19 +575,6 @@ private:
             }
             iconCv_.notify_one();
             if (iconThread_.joinable()) iconThread_.join();
-            if (updateThread_.joinable()) {
-                // The update thread can be mid network-request/download (up
-                // to ~45s). An unconditional join() here would block the
-                // whole shutdown for that long and trigger a Windows "not
-                // responding" prompt. Wait briefly, then detach rather than
-                // block - PostQuitMessage follows shortly below, so the
-                // imminent process exit reaps the thread instead.
-                if (WaitForSingleObject(updateThread_.native_handle(), 250) == WAIT_OBJECT_0) {
-                    updateThread_.join();
-                } else {
-                    updateThread_.detach();
-                }
-            }
             if constexpr (!kUiTest) {
                 FileIndex::Instance().Stop();
                 leanlauncher::obsidian::NoteIndex::Instance().Stop();
@@ -731,12 +676,6 @@ private:
                 settings_.showTrayIcon = ReadDword(key, L"ShowTrayIcon", 1) != 0;
                 settings_.keepOpenOnFocusLoss = ReadDword(key, L"KeepOpenOnFocusLoss", 0) != 0;
                 settings_.restoreLastQuery = ReadDword(key, L"RestoreLastQuery", 0) != 0;
-                // Fallback must match settings_.checkForUpdates's coded default (false,
-                // per NFR-003: no release pipeline yet, opt-in only). A fallback of 1
-                // here would silently re-enable background update checks the moment
-                // the HKCU\Software\LeanLauncher key exists for any other reason, even
-                // if CheckForUpdates itself was never written.
-                settings_.checkForUpdates = ReadDword(key, L"CheckForUpdates", 0) != 0;
                 settings_.enableFileSearch = ReadDword(key, L"FileSearchEnabled", 1) != 0;
                 settings_.enableWebSearch = ReadDword(key, L"WebSearchEnabled", 1) != 0;
                 settings_.enableSystemCommands = ReadDword(key, L"SystemCommandsEnabled", 1) != 0;
@@ -767,15 +706,6 @@ private:
                 settings_.bringObsidianToFront = ReadDword(key, L"BringObsidianToFront", 0) != 0;
                 settings_.quickOpenTarget =
                     std::clamp(static_cast<int>(ReadDword(key, L"QuickOpenTarget", 0)), 0, kQuickOpenTargetCount - 1);
-                const DWORD low = ReadDword(key, L"LastUpdateCheckLow", 0);
-                const DWORD high = ReadDword(key, L"LastUpdateCheckHigh", 0);
-                lastUpdateCheck_ = (static_cast<uint64_t>(high) << 32) | low;
-
-                // Update endpoints are compile-time constants only (kDefaultReleasesUrl /
-                // kDefaultApiHost / kDefaultApiPath) - no registry override. This used to
-                // read UpdateReleasesUrl/UpdateApiHost/UpdateApiPath from HKCU with no
-                // validation and no Settings UI to set them, letting any unprivileged local
-                // process redirect the updater to an attacker-controlled host.
                 wchar_t buf[512]{};
                 DWORD bufSize = sizeof(buf);
                 if (RegGetValueW(key, nullptr, L"VaultPath", RRF_RT_REG_SZ, nullptr, buf, &bufSize) == ERROR_SUCCESS && buf[0]) {
@@ -1077,7 +1007,6 @@ private:
                 {L"ShowTrayIcon", settings_.showTrayIcon ? 1u : 0u},
                 {L"KeepOpenOnFocusLoss", settings_.keepOpenOnFocusLoss ? 1u : 0u},
                 {L"RestoreLastQuery", settings_.restoreLastQuery ? 1u : 0u},
-                {L"CheckForUpdates", settings_.checkForUpdates ? 1u : 0u},
                 {L"FileSearchEnabled", settings_.enableFileSearch ? 1u : 0u},
                 {L"WebSearchEnabled", settings_.enableWebSearch ? 1u : 0u},
                 {L"SystemCommandsEnabled", settings_.enableSystemCommands ? 1u : 0u},
@@ -1149,117 +1078,6 @@ private:
             writeStringSetting(L"LogTargetNote", settings_.logTargetNote);
             RegCloseKey(key);
             if (!saved) settingsStatus_ = L"Could not save this setting.";
-        }
-    }
-
-    void SaveLastUpdateCheck(uint64_t timestamp) {
-        if constexpr (!kUiTest) {
-            HKEY key = nullptr;
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsRegistryPath, 0, nullptr, 0,
-                    KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
-                const DWORD low = static_cast<DWORD>(timestamp & 0xFFFFFFFF);
-                const DWORD high = static_cast<DWORD>(timestamp >> 32);
-                RegSetValueExW(key, L"LastUpdateCheckLow", 0, REG_DWORD,
-                    reinterpret_cast<const BYTE*>(&low), sizeof(low));
-                RegSetValueExW(key, L"LastUpdateCheckHigh", 0, REG_DWORD,
-                    reinterpret_cast<const BYTE*>(&high), sizeof(high));
-                RegCloseKey(key);
-            }
-        }
-    }
-
-    // `manual` is the About tab's "Check for updates" row (US-029): it runs
-    // even with automatic checks turned off, and skips the 24h throttle.
-    void CheckForUpdatesAsync(bool force = false, bool manual = false) {
-        if constexpr (kUiTest) return;
-        if (!manual && !settings_.checkForUpdates) return;
-        if (manual) force = true;
-        const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
-        // Throttle to at most once per 24h unless explicitly forced (startup
-        // used to pass force=true unconditionally, so this check was never
-        // actually consulted and the update endpoint got hit on every launch).
-        if (!force && !takeoff::ShouldCheckForUpdates(lastUpdateCheck_, now, settings_.checkForUpdates)) {
-            return;
-        }
-        if (updateInProgress_->exchange(true)) {
-            // Already checking or downloading, do not block UI. The one
-            // exception: the worker has already posted its result (the row
-            // no longer reads Checking/Downloading) and is only unwinding, so
-            // a manual click would be silently dropped - wait for it instead.
-            const bool workerFinishing = updateState_ != takeoff::UpdateCheckState::Checking &&
-                updateState_ != takeoff::UpdateCheckState::Downloading;
-            if (!manual || !workerFinishing || !updateThread_.joinable()) return;
-            updateThread_.join();
-            *updateInProgress_ = true; // the worker's guard cleared it on exit
-        }
-        if (updateThread_.joinable()) {
-            updateThread_.join();
-        }
-        lastUpdateCheck_ = now;
-        SaveLastUpdateCheck(now);
-        updateState_ = takeoff::UpdateCheckState::Checking;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        const HWND hwnd = hwnd_;
-        const std::wstring host = apiHost_;
-        const std::wstring path = apiPath_;
-        try {
-            // The flag is held by shared_ptr and captured by value: shutdown may
-            // detach this thread, so the guard can outlive the LauncherWindow.
-            updateThread_ = std::thread([hwnd, host, path, flag = updateInProgress_] {
-                struct Guard {
-                    std::shared_ptr<std::atomic<bool>> flag;
-                    ~Guard() { *flag = false; }
-                } guard{flag};
-
-                std::wstring tag;
-                std::wstring htmlUrl;
-                std::wstring assetUrl;
-                takeoff::ReleaseAssets assets;
-                // The handler takes ownership of the posted result, so only
-                // release it once the post is known to have succeeded - it
-                // fails if shutdown got there first.
-                auto post = [hwnd, &tag, &htmlUrl](UINT message, WPARAM verdict, std::wstring stagedPath = {},
-                                                   std::string sha256 = {}) {
-                    auto p = std::make_unique<takeoff::UpdateCheckResult>(
-                        takeoff::UpdateCheckResult{tag, htmlUrl, std::move(stagedPath), std::move(sha256)});
-                    if (PostMessageW(hwnd, message, verdict, reinterpret_cast<LPARAM>(p.get()))) {
-                        p.release();
-                    }
-                };
-                if (!takeoff::QueryLatestReleaseInfo(host, path, tag, htmlUrl, assetUrl, &assets)) {
-                    post(kUpdateCheckCompletedMessage, 3);
-                    return;
-                }
-                if (takeoff::IsNewerVersion(tag, takeoff::kAppVersion)) {
-                    const std::wstring stagingPath = takeoff::GetUpdateStagingPath(tag);
-                    // A file left in the staging folder by an earlier session has no
-                    // hash pinned by this session (the folder is user-writable), so
-                    // it is downloaded again rather than trusted for an elevated install.
-                    // US-040: the download only counts once its signature checks out.
-                    if (!assets.exe.empty() && !stagingPath.empty()) {
-                        post(kUpdateProgressMessage, 0);
-                        std::string sha256;
-                        switch (takeoff::DownloadAndVerifyUpdate(assets, tag, stagingPath, sha256)) {
-                        case takeoff::UpdateDownloadOutcome::Verified:
-                            post(kUpdateCheckCompletedMessage, 2, stagingPath, std::move(sha256));
-                            return;
-                        case takeoff::UpdateDownloadOutcome::Unverified:
-                            post(kUpdateCheckCompletedMessage, 4);
-                            return;
-                        case takeoff::UpdateDownloadOutcome::DownloadFailed:
-                            break;
-                        }
-                    }
-                    post(kUpdateCheckCompletedMessage, 1);
-                    return;
-                }
-                post(kUpdateCheckCompletedMessage, 0);
-            });
-        } catch (const std::system_error&) {
-            *updateInProgress_ = false;
-            // Don't leave the row stuck on "Checking…" (unclickable).
-            updateState_ = takeoff::NextUpdateState(3, updateDownloaded_, updateAvailable_);
-            InvalidateRect(hwnd_, nullptr, FALSE);
         }
     }
 
@@ -1402,44 +1220,6 @@ private:
         trayIconAdded_ = false;
     }
 
-    void RestartToUpdate() {
-        std::wstring targetPath = downloadedUpdatePath_;
-        if (targetPath.empty() || !takeoff::ValidateExecutableFile(targetPath)) {
-            wchar_t localAppData[MAX_PATH]{};
-            if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0 && localAppData[0]) {
-                std::error_code ec;
-                std::filesystem::path updateDir = std::filesystem::path(localAppData) / L"LeanLauncher" / L"updates";
-                for (const auto& entry : std::filesystem::directory_iterator(updateDir, ec)) {
-                    if (entry.is_regular_file(ec) && entry.path().extension() == L".exe") {
-                        if (takeoff::ValidateExecutableFile(entry.path().wstring())) {
-                            targetPath = entry.path().wstring();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        // The pinned hash only belongs to the file it was computed for.
-        const std::string expectedSha256 = targetPath == downloadedUpdatePath_ ? downloadedUpdateSha256_ : std::string();
-        const takeoff::ApplyResult result = targetPath.empty()
-            ? takeoff::ApplyResult::Failed
-            : takeoff::ApplyUpdateAndRestart(targetPath, expectedSha256, hwnd_);
-        switch (takeoff::RestartReactionFor(result)) {
-        case takeoff::RestartReaction::ExitLauncher:
-            DestroyWindow(hwnd_);
-            return;
-        case takeoff::RestartReaction::StayWithMessage:
-            MessageBoxW(hwnd_, takeoff::RestartMessageFor(result), L"Lean Launcher update",
-                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-            return;
-        case takeoff::RestartReaction::StayMessageAndOpenReleases:
-            MessageBoxW(hwnd_, takeoff::RestartMessageFor(result), L"Lean Launcher update",
-                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
-            ShellExecuteW(nullptr, L"open", releasesUrl_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return;
-        }
-    }
-
     void HandleTrayMessage(UINT message) {
         if (message == NIN_BALLOONUSERCLICK || message == NIN_BALLOONTIMEOUT || message == NIN_BALLOONHIDE) {
             if (message == NIN_BALLOONUSERCLICK && pomodoroBreakOffer_ && settings_.enablePomodoro && !pomodoro_) {
@@ -1461,10 +1241,6 @@ private:
         GetCursorPos(&point);
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        if (updateDownloaded_) {
-            AppendMenuW(menu, MF_STRING, 5, Tr(L"Restart to Update").data());
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        }
         AppendMenuW(menu, MF_STRING, 1, Tr(L"Open Lean Launcher").data());
         AppendMenuW(menu, MF_STRING, 2, Tr(L"Settings").data());
         AppendMenuW(menu, MF_STRING, 4, Tr(L"Reload Programs").data());
@@ -1478,7 +1254,6 @@ private:
         else if (command == 2) { Show(); OpenSettings(); }
         else if (command == 3) DestroyWindow(hwnd_);
         else if (command == 4) TriggerAppReindex();
-        else if (command == 5) RestartToUpdate();
     }
 
     void ApplyBackdrop() {
@@ -1645,8 +1420,7 @@ private:
 
     enum class SettingsCategory : uint8_t { General, Search, Tools, Snippets, Obsidian, About };
 
-    // Settings rows 0-3: keyboard shortcuts. 4-6: system (4-5 General; 6, the
-    // startup update check, lives in About's UPDATES card). 7-14: search (7
+    // Settings rows 0-3: keyboard shortcuts. 4-5: system. 7-14: search (7
     // File search, 8 Web search, 9 Search engine picker - US-016; 10-12 add
     // the File/Web/App search prefix fields - US-017; 13-14 add Edit
     // exclusions.../Help - US-019). 15-39: Obsidian (only row 15 is active
@@ -1657,9 +1431,8 @@ private:
     // ObsidianVisibleRows(). 40-43 are later Obsidian additions (capture
     // target notes - US-025; quick-open target - US-026), numbered after 39
     // so no existing row ID shifts - like every Obsidian row, their screen
-    // position comes from ObsidianVisibleRows(), not the number. 44-45 are the
-    // About tab's rows, check now then GitHub, in screen order (they
-    // sit in no card list - see IsRowInCategory). 46 is the Reset button, handled as a sentinel row rather than a real
+    // position comes from ObsidianVisibleRows(), not the number. 45 is the About tab GitHub link. It does not
+    // sit in a card list. 46 is the Reset button, handled as a sentinel row rather than a real
     // settings row.
     // Rows 9-14 are not part of the Obsidian block below - they live in the
     // Search category alongside rows 7-8 - so every Obsidian row constant
@@ -1700,7 +1473,6 @@ private:
     static constexpr int kRowNoteAddTargetNote = 41;
     static constexpr int kRowLogTargetNote = 42;
     static constexpr int kRowQuickOpenTarget = 43;
-    static constexpr int kRowAboutCheckUpdates = 44;
     static constexpr int kRowAboutGithubLink = 45;
     static constexpr int kRowResetToDefaults = 46;
     // 47+: feature toggles (NFR-018), numbered after the Reset sentinel so no
@@ -1735,7 +1507,6 @@ private:
     static constexpr int kRowTheme = 75;
     static constexpr int kRowTaskTextPrefix = 76;
     static constexpr int kSettingsMaxRow = kRowTaskTextPrefix;
-    static constexpr int kRowCheckForUpdatesOnStart = 6;  // shown in About's UPDATES card
 
     // Every tab except Obsidian (an accordion) and About (fixed layout) is an
     // ordered list of cards. A row's position comes from its place in these
@@ -1907,8 +1678,7 @@ private:
     bool IsRowInCategory(int row, SettingsCategory cat) const {
         if (cat == SettingsCategory::Obsidian) return ObsidianRowRank(row) >= 0;
         if (cat == SettingsCategory::About) {
-            return row == kRowCheckForUpdatesOnStart || row == kRowAboutCheckUpdates ||
-                row == kRowAboutGithubLink;
+            return row == kRowAboutGithubLink;
         }
         const auto list = CardsFor(cat);
         return leanlauncher::settings_layout::FindRow(list.cards, list.count, row).Found();
@@ -1919,7 +1689,7 @@ private:
         std::vector<int> rows;
         if (cat == SettingsCategory::Obsidian) return ObsidianVisibleRows();
         if (cat == SettingsCategory::About) {
-            return {kRowCheckForUpdatesOnStart, kRowAboutCheckUpdates, kRowAboutGithubLink};
+            return {kRowAboutGithubLink};
         }
         const auto list = CardsFor(cat);
         for (std::size_t c = 0; c < list.count; ++c) {
@@ -1980,13 +1750,7 @@ private:
         return leanlauncher::settings_layout::ContentBottom(list.cards, list.count);
     }
 
-    // About tab layout: version/author lines, "UPDATES" header@66 and its
-    // two-row card@86 (the startup-check toggle, then Check now - US-029), then
-    // "LINKS" and "INDEX", each header 18px below the previous card
-    // and its card 20px below the header - the same header/card spacing the
-    // card-based tabs use.
-    static constexpr float AboutUpdatesCardTop() { return 86.0f; }
-    static constexpr float AboutLinksHeaderTop() { return AboutUpdatesCardTop() + 2 * kSettingsRowHeight + 18.0f; }
+    static constexpr float AboutLinksHeaderTop() { return 66.0f; }
     static constexpr float AboutLinksCardTop() { return AboutLinksHeaderTop() + 20.0f; }
     static constexpr float AboutIndexHeaderTop() { return AboutLinksCardTop() + kSettingsRowHeight + 18.0f; }
     static constexpr float AboutIndexCardTop() { return AboutIndexHeaderTop() + 20.0f; }
@@ -2016,8 +1780,6 @@ private:
         if (settingsCategory_ == SettingsCategory::Obsidian) {
             return 36.0f + ObsidianRowRank(row) * kSettingsRowHeight;
         } else if (settingsCategory_ == SettingsCategory::About) {
-            if (row == kRowCheckForUpdatesOnStart) return AboutUpdatesCardTop();
-            if (row == kRowAboutCheckUpdates) return AboutUpdatesCardTop() + kSettingsRowHeight;
             return AboutLinksCardTop();
         }
         const auto list = CardsFor(settingsCategory_);
@@ -2062,7 +1824,7 @@ private:
         // Landing on the first row of a card scrolls its header into view too.
         float sectionHeaderTop = rTop;
         if (settingsCategory_ == SettingsCategory::Obsidian || settingsCategory_ == SettingsCategory::About) {
-            if (row == kRowObsidianEnabled || row == kRowCheckForUpdatesOnStart) sectionHeaderTop = 16.0f;
+            if (row == kRowObsidianEnabled || row == kRowAboutGithubLink) sectionHeaderTop = 16.0f;
         } else {
             const auto list = CardsFor(settingsCategory_);
             const auto slot = leanlauncher::settings_layout::FindRow(list.cards, list.count, row);
@@ -3524,7 +3286,7 @@ private:
         RegCloseKey(key);
     }
 
-    // A timer running when Lean Launcher closed (e.g. Restart to update) carries on.
+    // A timer running when Lean Launcher closed carries on.
     void RestorePomodoro() {
         if constexpr (kUiTest) return;
         if (!settings_.enablePomodoro) return;
@@ -3799,7 +3561,6 @@ private:
         SaveSettings();
         ApplyRuntimeSettings(before, L"");  // also restarts the file index if it was off (NFR-018)
         settingsStatus_ = L"Settings reset to default.";
-        CheckForUpdatesAsync(true);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -4243,19 +4004,6 @@ private:
             ShellExecuteW(nullptr, L"open", takeoff::kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
             return;
         }
-        if (row == kRowAboutCheckUpdates) {
-            if (!takeoff::IsUpdateRowClickable(updateState_)) return;
-            if (updateState_ == takeoff::UpdateCheckState::Ready) {
-                RestartToUpdate();
-            } else if (updateState_ == takeoff::UpdateCheckState::Available ||
-                       updateState_ == takeoff::UpdateCheckState::Unverified) {
-                const std::wstring url = takeoff::ReleasePageUrlOrDefault(updateReleaseUrl_);
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            } else {
-                CheckForUpdatesAsync(true, true);
-            }
-            return;
-        }
         if (row == kRowFileSearchEditExclusions) {
             // File I/O + spawning the user's editor is a real side effect
             // that a UI test run must not trigger - mirrors the existing
@@ -4472,22 +4220,6 @@ private:
             settings_.showTrayIcon = !settings_.showTrayIcon;
             SaveSettings();
             UpdateTrayIcon();
-            break;
-        case 6:
-            settings_.checkForUpdates = !settings_.checkForUpdates;
-            SaveSettings();
-            if (!settings_.checkForUpdates) {
-                // A check that is already running still reports its result
-                // (the setting only gates automatic checks) - resetting the
-                // row now would show "Check now" while it keeps running.
-                if (!*updateInProgress_) {
-                    updateAvailable_ = false;
-                    updateDownloaded_ = false;
-                    updateState_ = takeoff::UpdateCheckState::Idle;
-                }
-            } else {
-                CheckForUpdatesAsync(true);
-            }
             break;
         case 7:
             settings_.enableFileSearch = !settings_.enableFileSearch;
@@ -6181,7 +5913,9 @@ private:
         if (action == 4) { TogglePinSelected(); return; }
         if (action == 0) { LaunchSelected(true); return; }
         if (action == 1) {
-            if (RevealApplication(ApplicationLocation(app))) {
+            const auto& location = ApplicationLocation(app);
+            const auto target = takeoff::ApplicationShortcutTarget(location);
+            if ((!target.empty() && RevealApplication(target)) || RevealApplication(location)) {
                 Hide();
                 return;
             }
@@ -6205,7 +5939,7 @@ private:
         if (!virtualApp && (!fs::path(path).is_absolute() ||
                 GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)) return false;
 
-        // Select the indexed item itself. Resolving a .lnk can redirect Explorer to a shell host.
+        // Select the requested item without launching it.
         PIDLIST_ABSOLUTE raw = nullptr;
         if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &raw, 0, nullptr)) || !raw) return false;
         takeoff::UniquePidl item(raw);
@@ -6229,10 +5963,10 @@ private:
         return (HasResult() && IsPinnable(apps_[results_[selected_]])) ? 4 : 3;
     }
 
-    static constexpr float kMenuHeader = 44, kMenuRow = 33;
+    static constexpr float kMenuHeader = 40, kMenuRow = 34;
 
     D2D1_RECT_F ActionsRect(float x, float y) const {
-        constexpr float kActionsWidth = 250.0f;
+        constexpr float kActionsWidth = 232.0f;
         const float kActionsHeight = kMenuHeader + ActionCount() * kMenuRow + 6.0f;
         const float minLeft = 8.0f;
         const float maxLeft = (std::max)(minLeft, width_ - kActionsWidth - 8.0f);
@@ -6244,7 +5978,7 @@ private:
     }
 
     D2D1_RECT_F ActionsRect() const {
-        return ActionsRect(actionsPositioned_ ? actionsX_ : width_ - 262.0f,
+        return ActionsRect(actionsPositioned_ ? actionsX_ : width_ - 244.0f,
             actionsPositioned_ ? actionsY_ : FooterTop() - 160.0f);
     }
 
@@ -6432,14 +6166,6 @@ private:
                 SetCapture(hwnd_);
             }
         } else if (y >= FooterTop()) {
-            if (PointInUpdateIndicator(x, y)) {
-                if (updateDownloaded_) {
-                    RestartToUpdate();
-                } else {
-                    ShellExecuteW(nullptr, L"open", releasesUrl_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                }
-                return;
-            }
             if (x >= width_ / 2) {
                 ToggleActions();
             } else if (HasResult()) {
@@ -6588,13 +6314,6 @@ private:
         if (mouseKnown_ && std::abs(x - mouseX_) < 1 && std::abs(y - mouseY_) < 1) return;
         mouseX_ = x; mouseY_ = y;
         if (!mouseKnown_) { mouseKnown_ = true; return; }
-        if (updateAvailable_) {
-            const bool hovered = PointInUpdateIndicator(x, y);
-            if (hovered != updateHovered_) {
-                updateHovered_ = hovered;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-        }
         if (page_ == Page::Launcher && results_.empty() && settings_.enableWebSearch) {
             const bool hovered = PointInWebSearchCard(x, y);
             if (hovered != webSearchCardHovered_) {
@@ -6943,7 +6662,7 @@ private:
 
     IDWriteTextFormat* SettingsTitleFormat() const {
         return settings_.language == leanlauncher::appearance::Language::Chinese
-            ? chineseSettingsTitleFormat_.Get() : resultFormat_.Get();
+            ? compactTitleFormat_.Get() : resultFormat_.Get();
     }
 
     IDWriteTextFormat* SettingsHintFormat() const {
@@ -7381,19 +7100,6 @@ private:
         return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     }
 
-    D2D1_RECT_F UpdateIndicatorRect() const {
-        const float top = FooterTop();
-        const float cx = width_ / 2.0f;
-        const float halfWidth = updateDownloaded_ ? 80.0f : 70.0f;
-        return D2D1::RectF(cx - halfWidth, top, cx + halfWidth, height_);
-    }
-
-    bool PointInUpdateIndicator(float x, float y) const {
-        if (!updateAvailable_) return false;
-        const auto rect = UpdateIndicatorRect();
-        return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-    }
-
     bool PointInAdminAction(float x, float y) const {
         if (page_ != Page::Launcher || !HasResult()) return false;
         const AppEntry& app = apps_[results_[selected_]];
@@ -7410,55 +7116,6 @@ private:
             quicklaunch::FormatAdminBinding(settings_.administratorHotkey);
         const float adminWidth = 160.0f + KeyBadgesWidth(adminLabel) + 16.0f + 22.0f + 20.0f;
         return x >= 20.0f && x <= adminWidth;
-    }
-
-    void DrawUpdateIndicator() {
-        if (!updateAvailable_) return;
-        const auto rect = UpdateIndicatorRect();
-        const bool hovering = mouseKnown_ && PointInUpdateIndicator(mouseX_, mouseY_);
-
-        if (updateDownloaded_) {
-            const float btnHeight = 26.0f;
-            const float btnTop = rect.top + (kFooterHeight - btnHeight) / 2.0f;
-            const auto btnRect = D2D1::RectF(rect.left, btnTop, rect.right, btnTop + btnHeight);
-
-            const auto bgColor = highContrast_
-                ? (hovering ? SystemColor(COLOR_HIGHLIGHT) : SystemColor(COLOR_BTNFACE))
-                : (hovering ? D2D1::ColorF(0x3B82F6) : D2D1::ColorF(0x2563EB));
-            Fill(btnRect, bgColor, 6.0f);
-
-            brush_->SetColor(highContrast_
-                ? Foreground()
-                : (hovering ? ThemeInk(0.40f) : ThemeInk(0.20f)));
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(btnRect, 6.0f, 6.0f), brush_.Get(), 1.0f);
-
-            const std::wstring_view text = L"Restart to Update";
-            auto layout = Layout(text, hintFormat_.Get(), btnRect.right - btnRect.left, btnRect.bottom - btnRect.top);
-            if (layout) {
-                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                const auto textColor = highContrast_
-                    ? (hovering ? SystemColor(COLOR_HIGHLIGHTTEXT) : Foreground())
-                    : D2D1::ColorF(0xFFFFFF);
-                brush_->SetColor(textColor);
-                target_->DrawTextLayout(D2D1::Point2F(btnRect.left, btnRect.top), layout.Get(), brush_.Get(),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-            return;
-        }
-
-        const std::wstring_view text = L"Update Available";
-        auto layout = Layout(text, hintFormat_.Get(), rect.right - rect.left, rect.bottom - rect.top);
-        if (!layout) return;
-        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(text.size())});
-
-        const auto color = highContrast_ ? Foreground()
-            : hovering ? Surface(0x9EC5FE, 0x1D4ED8) : Surface(0x6EA8FE, 0x2563EB);
-        brush_->SetColor(color);
-        target_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush_.Get(),
-            D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     bool ShouldShowHotkeyWarning() const {
@@ -7671,25 +7328,23 @@ private:
                 hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_TRAILING);
             Key(L"↵", width_ - 48, top + (kFooterHeight - 22) / 2, 28);
         }
-        if (updateAvailable_) {
-            DrawUpdateIndicator();
-        } else if (pomodoro_ && page_ == Page::Launcher) {
+        if (pomodoro_ && page_ == Page::Launcher) {
             const long long left = leanlauncher::pomodoro::RemainingSeconds(pomodoro_->endTicks, NowTicks());
             Text(leanlauncher::pomodoro::FooterLabel(left), D2D1::RectF(width_ / 2 - 60, top, width_ / 2 + 60, height_),
                 hintFormat_.Get(), Muted(), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
 
-    void DrawPopupSurface(D2D1_RECT_F rect) {
+    void DrawPopupSurface(D2D1_RECT_F rect, bool actions = false) {
         if (!highContrast_) {
-            for (int n = 8; n > 0; --n) {
+            for (int n = actions ? 6 : 8; n > 0; --n) {
                 const float d = static_cast<float>(n);
                 Fill(D2D1::RectF(rect.left - d, rect.top + 3 - d, rect.right + d, rect.bottom + 3 + d),
-                    D2D1::ColorF(0x081326, IsLightTheme() ? 0.035f : 0.065f), 7 + d);
+                    D2D1::ColorF(0x081326, actions ? (IsLightTheme() ? 0.018f : 0.045f) : (IsLightTheme() ? 0.035f : 0.065f)), 7 + d);
             }
         }
         Fill(rect, highContrast_ ? SystemColor(COLOR_WINDOW) : Surface(0x252932, 0xFFFFFF), 7);
-        brush_->SetColor(highContrast_ ? Foreground() : Surface(0x596372, 0xABB7C8));
+        brush_->SetColor(highContrast_ ? Foreground() : actions ? Surface(0x414955, 0xDBE3EB) : Surface(0x596372, 0xABB7C8));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 7, 7), brush_.Get());
     }
 
@@ -7702,14 +7357,14 @@ private:
     void DrawActions() {
         if (!actionsOpen_ || !HasResult()) return;
         const auto rect = ActionsRect();
-        DrawPopupSurface(rect);
+        DrawPopupSurface(rect, true);
         const AppEntry& app = apps_[results_[selected_]];
         float titleLeft = rect.left + 14;
         const auto icon = iconCache_.find(app.iconPath.empty() ? app.path : app.iconPath);
         if (icon != iconCache_.end() && icon->second.bitmap) {
             target_->DrawBitmap(icon->second.bitmap.Get(),
-                D2D1::RectF(titleLeft, rect.top + 10, titleLeft + 20, rect.top + 30));
-            titleLeft += 29;
+                D2D1::RectF(titleLeft, rect.top + 11, titleLeft + 18, rect.top + 29));
+            titleLeft += 27;
         }
         Text(app.name, D2D1::RectF(titleLeft, rect.top, rect.right - 12, rect.top + 40),
             resultFormat_.Get(), Foreground());
@@ -7725,10 +7380,9 @@ private:
         const wchar_t* location = ApplicationLocation(app).rfind(L"shell:AppsFolder", 0) == 0
             ? L"Show in Applications" : L"Open file location";
         const wchar_t* appLabels[] = {L"Open as Administrator", location, L"Copy app name", L"Copy launch path", pinLabel};
-        const wchar_t* icons[] = {L"\uEA18", L"\uE838", L"\uE8C8", L"\uE71B",
+        const wchar_t* icons[] = {L"\uEA18", L"\uE8B7", L"\uE8C8", L"\uE71B",
             PinRank(results_[selected_]) >= 0 ? L"\uE77A" : L"\uE718"};
         const bool application = IsApplicationRow(app);
-        Fill(D2D1::RectF(rect.left + 12, rect.top + 39, rect.right - 12, rect.top + 40), ThemeInk(0.10f), 0);
         const wchar_t* fileLabels[] = {L"Open", L"Open containing folder", L"Copy file path", pinLabel};
         const wchar_t* calcLabels[] = {L"Copy result", L"Copy calculation", L"Open Windows Calculator"};
         const wchar_t* taskLabels[] = {L"Add task", L"Copy task text", L"Open today's note"};
@@ -7756,15 +7410,19 @@ private:
         for (int i = 0; i < actionCount; ++i) {
             const float top = rect.top + kMenuHeader + i * kMenuRow;
             const auto row = D2D1::RectF(rect.left + 6, top + 1, rect.right - 6, top + kMenuRow - 1);
-            if (application && (i == 2 || i == 4))
-                Line(row.left + 8, top, row.right - 8, top, ThemeInk(0.12f), 1);
-            const auto ink = DrawMenuSelection(row, i == actionSelected_);
+            if ((application && i == 4) || (isFileOrFolder && i == 3))
+                Line(row.left + 9, top, row.right - 9, top, ThemeInk(0.08f), 1);
+            const bool active = i == actionSelected_;
+            const auto accent = Surface(0x91E4D1, 0x096858);
+            if (active)
+                Fill(row, highContrast_ ? SystemColor(COLOR_HIGHLIGHT) : Surface(0x24443F, 0xE4F6F1), 6);
+            const auto ink = active ? (highContrast_ ? SystemColor(COLOR_HIGHLIGHTTEXT) : accent) : Foreground();
             if (application) {
                 Text(icons[i], D2D1::RectF(row.left + 8, row.top, row.left + 28, row.bottom),
-                    actionIconFormat_.Get(), ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    actionIconFormat_.Get(), active || highContrast_ ? ink : Surface(0xACB9C6, 0x617387), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-            Text(Tr(labels[i]), D2D1::RectF(row.left + (application ? 36 : 9), row.top, row.right - 28, row.bottom),
-                menuFormat_.Get(), ink);
+            Text(Tr(labels[i]), D2D1::RectF(row.left + (application ? 36 : 9), row.top, row.right - 25, row.bottom),
+                compactTitleFormat_.Get(), ink);
             if (i == actionSelected_)
                 Text(L"\u21B5", D2D1::RectF(row.right - 26, row.top, row.right - 6, row.bottom),
                     resultFormat_.Get(), ink, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -8410,13 +8068,6 @@ private:
                 D2D1::RectF(24, 38.0f + offsetY, width_ - 24, 56.0f + offsetY),
                 hintFormat_.Get(), Muted());
 
-            drawCard(L"UPDATES", 66.0f, AboutUpdatesCardTop(), 2);
-            DrawSettingsRow(kRowCheckForUpdatesOnStart, AboutUpdatesCardTop() + offsetY, L"Check on startup",
-                L"Check for updates when Lean Launcher starts", {}, true, settings_.checkForUpdates);
-            DrawSettingsRow(kRowAboutCheckUpdates, AboutUpdatesCardTop() + kSettingsRowHeight + offsetY, L"Check now",
-                takeoff::UpdateRowDescription(updateState_, takeoff::FormatLastUpdateCheck(lastUpdateCheck_)),
-                takeoff::UpdateRowText(updateState_, updateTag_), false, false, true);
-
             drawCard(L"LINKS", AboutLinksHeaderTop(), AboutLinksCardTop(), 1);
             DrawSettingsRow(kRowAboutGithubLink, AboutLinksCardTop() + offsetY, L"View on GitHub",
                 L"Open the Lean Launcher repository in your browser",
@@ -8605,7 +8256,7 @@ private:
     ComPtr<ID2D1HwndRenderTarget> target_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<IDWriteTextFormat> searchFormat_, resultFormat_, hintFormat_, menuFormat_, actionIconFormat_, calcResultFormat_;
-    ComPtr<IDWriteTextFormat> chineseSettingsTitleFormat_, chineseSettingsHintFormat_;
+    ComPtr<IDWriteTextFormat> compactTitleFormat_, chineseSettingsHintFormat_;
     ComPtr<IDWriteTextFormat> previewMonoFormat_;  // US-045: Text files in the preview panel
     std::unordered_map<std::wstring, IconEntry> iconCache_;
     std::thread iconThread_;
@@ -8720,26 +8371,8 @@ private:
     bool iconStop_ = false;
     int hoverLockRow_ = -1;
     float actionsX_ = 0, actionsY_ = 0;
-    bool updateAvailable_ = false;
-    bool updateDownloaded_ = false;
-    std::wstring downloadedUpdatePath_;
-    // SHA-256 of the bytes received when downloadedUpdatePath_ was downloaded in
-    // this session; empty when unknown. The elevated update helper checks it.
-    std::string downloadedUpdateSha256_;
-    // About tab update row (US-029). updateTag_/updateReleaseUrl_ come from
-    // the latest check that reached GitHub.
-    takeoff::UpdateCheckState updateState_ = takeoff::UpdateCheckState::Idle;
-    std::wstring updateTag_;
-    std::wstring updateReleaseUrl_;
-    bool updateHovered_ = false;
     bool webSearchCardHovered_ = false;
     bool adminActionHovered_ = false;
-    std::shared_ptr<std::atomic<bool>> updateInProgress_ = std::make_shared<std::atomic<bool>>(false);
-    std::thread updateThread_;
-    uint64_t lastUpdateCheck_ = 0;
-    std::wstring releasesUrl_ = takeoff::kDefaultReleasesUrl;
-    std::wstring apiHost_ = takeoff::kDefaultApiHost;
-    std::wstring apiPath_ = takeoff::kDefaultApiPath;
     std::thread indexWorkerThread_;
     HANDLE indexStopEvent_ = nullptr;
     HANDLE indexTriggerEvent_ = nullptr;

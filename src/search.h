@@ -197,8 +197,9 @@ inline int MatchScore(std::wstring_view name, std::wstring_view query) {
 
     // Check word boundary matches
     int bestWordMatch = -1;
-    size_t position = 0;
-    while ((position = name.find(query, position)) != std::wstring_view::npos) {
+    const size_t containedAt = name.find(query);
+    for (size_t position = containedAt; position != std::wstring_view::npos;
+         position = name.find(query, position + 1)) {
         if (position == 0 || name[position - 1] == L' ') {
             int wordIndex = 0;
             for (size_t k = 0; k < position; ++k) {
@@ -217,8 +218,10 @@ inline int MatchScore(std::wstring_view name, std::wstring_view query) {
                     : (8000 - wordIndex * 20 - static_cast<int>(name.size()));
             }
             if (s > bestWordMatch) bestWordMatch = s;
+            // Later whole words have a larger word-index penalty, and later
+            // prefixes score even lower. Keep any stronger earlier prefix.
+            if (isFullWord && bestWordMatch > 0) return bestWordMatch;
         }
-        ++position;
     }
     if (bestWordMatch > 0) {
         return bestWordMatch;
@@ -235,7 +238,6 @@ inline int MatchScore(std::wstring_view name, std::wstring_view query) {
         return 7200 - static_cast<int>(name.size());
     }
 
-    const size_t containedAt = name.find(query);
     if (containedAt != std::wstring_view::npos) {
         return 7000 - static_cast<int>(containedAt * 8 + name.size());
     }
@@ -571,6 +573,23 @@ struct PidlDeleter {
     }
 };
 using UniquePidl = std::unique_ptr<ITEMIDLIST UNALIGNED, PidlDeleter>;
+
+// Read the shortcut only on demand. Avoid Resolve(), which may display UI,
+// search for moved files or modify the user's shortcut.
+inline std::wstring ApplicationShortcutTarget(const std::wstring& path) {
+    if (_wcsicmp(PathFindExtensionW(path.c_str()), L".lnk") != 0) return {};
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    Microsoft::WRL::ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(), STGM_READ))) return {};
+
+    wchar_t target[32768]{};
+    if (link->GetPath(target, static_cast<int>(std::size(target)), nullptr, 0) != S_OK ||
+        !target[0] || PathIsRelativeW(target) ||
+        GetFileAttributesW(target) == INVALID_FILE_ATTRIBUTES) return {};
+    return target;
+}
 
 // Canonicalize shell:AppsFolder path
 inline std::wstring FormatAppsFolderPath(std::wstring_view parsingName) {

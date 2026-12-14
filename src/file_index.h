@@ -1171,10 +1171,7 @@ public:
     std::vector<FileSearchResult> Search(std::wstring_view query, size_t maxResults = 30) const {
         if (query.empty()) return {};
 
-        // Coarse-locked for the whole call (matches Count()'s existing
-        // locking style): pool_ isn't independently thread-safe, and
-        // search is already sub-millisecond, so lock hold time here is
-        // negligible.
+        // Keep the directory pool valid through scoring and path reconstruction.
         std::lock_guard<std::mutex> lock(mutex_);
         std::shared_ptr<const IndexSnapshot> snapshot = snapshot_;
         if (!snapshot || snapshot->chunksByDir.empty()) return {};
@@ -1199,19 +1196,14 @@ public:
             const FileItem* item;
             uint32_t parentDirIndex;
         };
-        std::vector<Candidate> candidates;
-        candidates.reserve(128);
         if (maxResults == 0) return {};
-
-        // Min-heap of the best maxResults scores seen so far. A candidate
-        // scoring strictly below the worst of them can never reach the final
-        // top maxResults, so it isn't collected: when every item matches (a
-        // common-letter query over a full disk), collecting all 500K and
-        // partial-sorting them was about half the query time (NFR-014). The
-        // top scores are exactly what they were; the order among equal
-        // scores was never defined (partial_sort isn't stable).
-        std::vector<int> topScores;
-        topScores.reserve(maxResults);
+        // Keep only the best K items, even when every file has the same score.
+        // As in partial_sort, ties at the cutoff don't displace an existing hit.
+        const auto higherScore = [](const Candidate& a, const Candidate& b) {
+            return a.score > b.score;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve((std::min)(maxResults, size_t{128}));
 
         const wchar_t firstChar = normQuery[0];
         const uint64_t queryMask = CharMask(normQuery);
@@ -1239,7 +1231,7 @@ public:
         uint32_t cachedParentIdx = (std::numeric_limits<uint32_t>::max)();
         size_t cachedParentLen = 0;
         bool parentHasQuery = false;
-        std::vector<char> parentHasToken(tokens.size(), 0);
+        std::vector<char> parentHasToken(isSingleToken ? 0 : tokens.size(), 0);
 
         for (const auto& chunk : snapshot->chunksByDir) {
             if (!chunk) continue;
@@ -1247,11 +1239,12 @@ public:
                 int s = -1;
 
                 // 1. Primary match: check if query matches the file/folder name directly
-                if (item.normName.size() >= (isSingleToken ? qLen : tokens.back().size()) &&
-                    (item.nameMask == 0 || MaskCanMatch(item.nameMask, queryMask))) {
-                    if (item.normName.find(firstChar) != std::wstring::npos) {
-                        s = ScoreFile(item.normName, normQuery, item.isDirectory);
-                    }
+                const bool canMatchName =
+                    item.normName.size() >= (isSingleToken ? qLen : tokens.back().size()) &&
+                    (item.nameMask == 0 || MaskCanMatch(item.nameMask, queryMask)) &&
+                    item.normName.find(firstChar) != std::wstring::npos;
+                if (canMatchName) {
+                    s = ScoreFile(item.normName, normQuery, item.isDirectory);
                 }
 
                 // 2. Secondary match: path / parent directory match
@@ -1259,8 +1252,8 @@ public:
                     if (item.parentDirIndex != cachedParentIdx) {
                         const std::wstring& dirNorm = pool_.Get(item.parentDirIndex).normPath;
                         cachedParentLen = dirNorm.size();
-                        parentHasQuery = dirNorm.find(normQuery) != std::wstring::npos;
-                        for (size_t t = 0; t < tokens.size(); ++t) {
+                        if (isSingleToken) parentHasQuery = dirNorm.find(normQuery) != std::wstring::npos;
+                        for (size_t t = 0; t < parentHasToken.size(); ++t) {
                             parentHasToken[t] = dirNorm.find(tokens[t]) != std::wstring::npos ? 1 : 0;
                         }
                         cachedParentIdx = item.parentDirIndex;
@@ -1270,7 +1263,7 @@ public:
                     const size_t pathLen = cachedParentLen + 1 + item.normName.size();
                     if (isSingleToken) {
                         // Contiguous substring in path (e.g. folder name in path)
-                        if (parentHasQuery || item.normName.find(normQuery) != std::wstring::npos) {
+                        if (parentHasQuery || (canMatchName && item.normName.find(normQuery) != std::wstring::npos)) {
                             const size_t penalty = (std::min)(pathLen / 4, size_t{300});
                             int pathScore = 2600 - static_cast<int>(penalty);
                             if (item.isDirectory) pathScore += 40;
@@ -1295,27 +1288,25 @@ public:
                     }
                 }
 
-                if (s > 0 && (topScores.size() < maxResults || s >= topScores.front())) {
+                if (s <= 0) continue;
+                if (candidates.size() < maxResults) {
                     candidates.push_back({s, &item, item.parentDirIndex});
-                    if (topScores.size() < maxResults) {
-                        topScores.push_back(s);
-                        std::push_heap(topScores.begin(), topScores.end(), std::greater<int>());
-                    } else if (s > topScores.front()) {
-                        std::pop_heap(topScores.begin(), topScores.end(), std::greater<int>());
-                        topScores.back() = s;
-                        std::push_heap(topScores.begin(), topScores.end(), std::greater<int>());
+                    if (candidates.size() == maxResults) {
+                        std::make_heap(candidates.begin(), candidates.end(), higherScore);
                     }
+                } else if (s > candidates.front().score) {
+                    std::pop_heap(candidates.begin(), candidates.end(), higherScore);
+                    candidates.back() = {s, &item, item.parentDirIndex};
+                    std::push_heap(candidates.begin(), candidates.end(), higherScore);
                 }
             }
         }
 
         if (candidates.empty()) return {};
 
-        const size_t count = (std::min)(maxResults, candidates.size());
-        std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
-            [](const Candidate& a, const Candidate& b) {
-                return a.score > b.score;
-            });
+        const size_t count = candidates.size();
+        if (count < maxResults) std::make_heap(candidates.begin(), candidates.end(), higherScore);
+        std::sort_heap(candidates.begin(), candidates.end(), higherScore);
 
         std::vector<FileSearchResult> results;
         results.reserve(count);

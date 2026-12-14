@@ -12,12 +12,11 @@ add_executable(${target} WIN32
     src/settings.h
     src/appearance.h
     src/translations.inc
-    src/updates.h
+    src/app_info.h
     src/sha256.h
     src/sha512.h
     src/ed25519.h
     src/minisign.h
-    src/update_apply.h
     src/calculator.h
     src/obsidian_config.h
     src/daily_note.h
@@ -64,7 +63,6 @@ target_link_libraries(${target} PRIVATE
     windowscodecs
     imm32
     advapi32
-    winhttp
     powrprof
     version
 )

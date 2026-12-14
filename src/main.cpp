@@ -30,7 +30,7 @@
 #include "resource.h"
 #include "search.h"
 #include "settings.h"
-#include "updates.h"
+#include "app_info.h"
 #include "file_index.h"
 #include "calculator.h"
 #include "obsidian_config.h"
@@ -48,7 +48,6 @@
 #include "pomodoro.h"
 #include "preview.h"
 #include "expander.h"
-#include "update_apply.h"
 
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
@@ -81,12 +80,8 @@ constexpr UINT kAppsReadyMessage = WM_APP + 1;
 constexpr UINT kShowLauncherMessage = WM_APP + 2;
 constexpr UINT kTrayMessage = WM_APP + 3;
 constexpr UINT kIconReadyMessage = WM_APP + 4;
-constexpr UINT kUpdateCheckCompletedMessage = WM_APP + 5;
 constexpr UINT kExitLauncherMessage = WM_APP + 6;
 constexpr UINT kShellNotifyMessage = WM_APP + 7;
-// Update worker -> UI: "a newer release was found, downloading it" (US-029).
-// WM_APP + 8 to + 11 are taken by file_index.h, note_index.h, obsidian_config.h.
-constexpr UINT kUpdateProgressMessage = WM_APP + 12;
 // Recycle Bin worker -> UI: item count and size for the Empty Recycle Bin row (US-041).
 constexpr UINT kRecycleBinInfoMessage = WM_APP + 13;
 // Path worker -> UI: a folder listing for path completion (US-043); lParam owns a PathListing.
@@ -97,7 +92,6 @@ constexpr UINT_PTR kCaretTimer = 1;
 constexpr UINT_PTR kHotkeyTimer = 2;
 constexpr UINT_PTR kRenderRetryTimer = 3;
 constexpr UINT_PTR kTrimTimer = 4;
-constexpr UINT_PTR kUpdateCheckTimer = 5;
 // Clears a pending "Press Enter again" system command after its timeout (US-041).
 constexpr UINT_PTR kCommandConfirmTimer = 6;
 // Gives up waiting for a network folder listing after 10 s (US-043).
@@ -867,22 +861,6 @@ bool ShouldReplaceRunningInstance() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int nCmdShow) {
-    // Elevated update helper: handled before anything else, so it never creates a
-    // launcher window or touches the single-instance mutex.
-    {
-        int argc = 0;
-        if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-            std::vector<std::wstring> args;
-            bool applyUpdate = false;
-            for (int i = 1; i < argc; ++i) {
-                args.emplace_back(argv[i]);
-                if (takeoff::IsApplyUpdateSwitch(argv[i])) applyUpdate = true;
-            }
-            LocalFree(argv);
-            if (applyUpdate) return takeoff::RunApplyUpdateMode(args);
-        }
-    }
-
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Always expose the isolated test fixture, including SW_HIDE launches.
     const bool startMinimized = !kUiTest && ShouldStartMinimized(nCmdShow);
@@ -966,16 +944,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int nCmdShow) {
             }
             while (PeekMessageW(&message, nullptr, kIconReadyMessage, kIconReadyMessage, PM_REMOVE)) {
                 delete reinterpret_cast<IconResult*>(message.lParam);
-            }
-            // Both update messages carry an owned UpdateCheckResult (or null,
-            // which delete tolerates).
-            while (PeekMessageW(&message, nullptr, kUpdateCheckCompletedMessage,
-                    kUpdateCheckCompletedMessage, PM_REMOVE)) {
-                delete reinterpret_cast<takeoff::UpdateCheckResult*>(message.lParam);
-            }
-            while (PeekMessageW(&message, nullptr, kUpdateProgressMessage,
-                    kUpdateProgressMessage, PM_REMOVE)) {
-                delete reinterpret_cast<takeoff::UpdateCheckResult*>(message.lParam);
             }
             while (PeekMessageW(&message, nullptr, kKnownVaultsReadyMessage,
                     kKnownVaultsReadyMessage, PM_REMOVE)) {
